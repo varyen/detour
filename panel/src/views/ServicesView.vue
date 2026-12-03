@@ -27,7 +27,14 @@ import UiButton from "@/components/UiButton.vue";
 import SwitchToggle from "@/components/SwitchToggle.vue";
 import SegmentedControl from "@/components/SegmentedControl.vue";
 import { overview, poll, services } from "@/api";
-import type { EngineConfig, EngineMode, LanClient, SwapStatus } from "@/api";
+import type {
+  DnswatchMode,
+  DnswatchStatus,
+  EngineConfig,
+  EngineMode,
+  LanClient,
+  SwapStatus,
+} from "@/api";
 import { useStatusStore } from "@/stores/status";
 import { useSessionStore } from "@/stores/session";
 import { useToastStore } from "@/stores/toast";
@@ -158,6 +165,7 @@ const open = reactive<Record<string, boolean>>({
   cert: false,
   push: false,
   offload: false,
+  dnswatch: false,
   swap: false,
   backup: false,
   account: false,
@@ -187,6 +195,7 @@ const pushCfg = ref<PushCfg | null>(null);
 const pushSub = ref<PushSubscription | null>(null);
 const pushPerm = ref<NotificationPermission>("default");
 const offload = ref<OffloadState | null>(null);
+const dnswatch = ref<DnswatchStatus | null>(null);
 const engine = ref<EngineConfig | null>(null);
 const swap = ref<SwapStatus | null>(null);
 
@@ -269,6 +278,10 @@ async function loadOffload() {
   offload.value = wide<OffloadState | null>(await services.offloadStatus());
 }
 
+async function loadDnswatch() {
+  dnswatch.value = await services.dnswatchStatus();
+}
+
 async function loadSwap() {
   swap.value = await services.swapStatus();
 }
@@ -295,6 +308,7 @@ async function loadAll() {
     loadCert(),
     loadPush(),
     loadOffload(),
+    loadDnswatch(),
     loadEngine(),
     loadSwap(),
     loadClients(),
@@ -686,6 +700,170 @@ async function kickOffload() {
     await loadOffload();
   } catch (e) {
     toast.fromError(e, "Не удалось перезапустить ускоритель");
+  } finally {
+    busy.value = "";
+  }
+}
+
+/* ---------------- сторож шифрованного DNS ---------------- */
+
+const dnswatchSupported = computed(
+  () => dnswatch.value?.supported === true && dnswatch.value?.active === true,
+);
+
+const dnswatchMode = computed({
+  get: () => dnswatch.value?.mode ?? "auto",
+  set: (m: DnswatchMode) => void setDnswatchMode(m),
+});
+
+const dnsDisabled = computed(() => dnswatch.value?.disabled ?? []);
+
+const dnswatchSummary = computed(() => {
+  const s = dnswatch.value;
+  if (!s) return "";
+  const ups = s.upstreams ?? [];
+  const bad = ups.filter((u) => u.code && u.code !== "200" && u.code !== "skip").length;
+  const parts = [`${ups.length} ${plural(ups.length, "сервер", "сервера", "серверов")}`];
+  if (bad) parts.push(`не отвечает ${bad}`);
+  if (dnsDisabled.value.length) parts.push(`отключено ${dnsDisabled.value.length}`);
+  return parts.join(", ");
+});
+
+function plural(n: number, one: string, few: string, many: string) {
+  const m10 = n % 10;
+  const m100 = n % 100;
+  if (m10 === 1 && m100 !== 11) return one;
+  if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return few;
+  return many;
+}
+
+function dnsHost(url: string) {
+  return url.replace(/^[a-z]+:\/\//, "").replace(/\/dns-query$/, "");
+}
+
+function dnsState(code?: string, time?: string) {
+  if (!code) return "ещё не проверялся";
+  if (code === "skip") return "не проверяется";
+  if (code === "200") return time ? `${Math.round(parseFloat(time) * 1000)} мс` : "отвечает";
+  if (code === "000") return "нет ответа";
+  return `ошибка ${code}`;
+}
+
+async function setDnswatchMode(mode: DnswatchMode) {
+  busy.value = "dnswatch";
+  try {
+    dnswatch.value = await services.dnswatchSet({ mode });
+    toast.ok(
+      mode === "off"
+        ? "Роутер больше не следит за DNS-серверами"
+        : mode === "notify"
+          ? "Роутер сообщит о неработающем сервере, но отключать не станет"
+          : "Неработающий сервер роутер отключит сам",
+    );
+  } catch (e) {
+    toast.fromError(e, "Не удалось изменить режим");
+    await loadDnswatch();
+  } finally {
+    busy.value = "";
+  }
+}
+
+async function restoreDns(url: string) {
+  busy.value = `dns:${url}`;
+  try {
+    dnswatch.value = await services.dnswatchRestore(url);
+    toast.ok(`${dnsHost(url)} снова в списке`);
+  } catch (e) {
+    toast.fromError(e, "Не удалось вернуть сервер");
+  } finally {
+    busy.value = "";
+  }
+}
+
+const geo = computed(() => dnswatch.value?.geo ?? null);
+const geoUrl = ref("");
+const geoDomainsText = ref("");
+
+watch(
+  geo,
+  (g) => {
+    if (!g) return;
+    geoUrl.value = g.url;
+    geoDomainsText.value = (g.domains ?? []).join("\n");
+  },
+  { immediate: true },
+);
+
+const geoEnabled = computed({
+  get: () => geo.value?.enabled === true,
+  set: (v: boolean) => void setGeo(v),
+});
+
+const geoDirty = computed(() => {
+  const g = geo.value;
+  if (!g) return false;
+  return (
+    geoUrl.value.trim() !== g.url ||
+    parseDomains(geoDomainsText.value).join(" ") !== (g.domains ?? []).join(" ")
+  );
+});
+
+function parseDomains(text: string) {
+  return text
+    .split(/[\s,;]+/)
+    .map((d) => d.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+async function setGeo(on: boolean) {
+  busy.value = "geo";
+  try {
+    dnswatch.value = await services.dnswatchSet({ geo: on });
+    toast.ok(on ? "Домены из списка идут через отдельный сервер" : "Отдельный сервер выключен");
+  } catch (e) {
+    toast.fromError(e, "Не удалось переключить");
+    await loadDnswatch();
+  } finally {
+    busy.value = "";
+  }
+}
+
+async function saveGeo() {
+  const g = geo.value;
+  if (!g) return;
+  busy.value = "geo-save";
+  try {
+    const url = geoUrl.value.trim();
+    if (url !== g.url) dnswatch.value = await services.dnswatchSet({ geo_url: url });
+    const list = parseDomains(geoDomainsText.value);
+    if (list.join(" ") !== (g.domains ?? []).join(" "))
+      dnswatch.value = await services.dnswatchGeoDomains(list);
+    toast.ok("Сохранено");
+  } catch (e) {
+    toast.fromError(e, "Не удалось сохранить");
+  } finally {
+    busy.value = "";
+  }
+}
+
+async function resetGeoDomains() {
+  busy.value = "geo-reset";
+  try {
+    dnswatch.value = await services.dnswatchGeoDomains("default");
+    toast.ok("Вернул встроенный список");
+  } catch (e) {
+    toast.fromError(e, "Не удалось вернуть список");
+  } finally {
+    busy.value = "";
+  }
+}
+
+async function forgetDns(url: string) {
+  busy.value = `dns-forget:${url}`;
+  try {
+    dnswatch.value = await services.dnswatchForget(url);
+  } catch (e) {
+    toast.fromError(e, "Не удалось убрать запись");
   } finally {
     busy.value = "";
   }
@@ -1347,6 +1525,107 @@ onBeforeUnmount(() => unregister?.());
       </div>
     </ServicePanel>
 
+    <!-- ===== сторож шифрованного DNS ===== -->
+    <ServicePanel
+      v-if="dnswatchSupported"
+      id="svc-dnswatch"
+      v-model:open="open.dnswatch"
+      icon="dns"
+      title="Шифрованный DNS"
+      :summary="dnswatchSummary"
+      :chip="dnswatch?.mode === 'off' ? 'без присмотра' : 'под присмотром'"
+      :tone="dnsDisabled.length ? 'warn' : dnswatch?.mode === 'off' ? 'warn' : 'ok'"
+    >
+      <p class="lead">
+        Роутер спрашивает адреса сайтов у нескольких DNS-серверов сразу. Если один из
+        них перестаёт отвечать, запросы к нему копятся, съедают память, и роутер
+        начинает тормозить и терять интернет. Роутер проверяет серверы раз в минуту и
+        убирает тот, что молчит {{ dnswatch?.fails ?? 5 }} минут подряд, пока
+        остальные работают. Последний сервер он не трогает никогда.
+      </p>
+
+      <SegmentedControl
+        v-model="dnswatchMode"
+        label="Что делать с неработающим сервером"
+        :busy="busy === 'dnswatch'"
+        :options="[
+          { value: 'auto', label: 'Отключать' },
+          { value: 'notify', label: 'Только сообщать' },
+          { value: 'off', label: 'Не следить' },
+        ]"
+      />
+
+      <ul v-if="dnswatch?.upstreams?.length" class="pcheck-list">
+        <li v-for="u in dnswatch.upstreams" :key="u.url">
+          <span class="pcheck-title mono">{{ dnsHost(u.url) }}</span>
+          <span
+            class="pcheck-state"
+            :class="{ on: u.code === '200', left: !!u.code && u.code !== '200' && u.code !== 'skip' }"
+          >{{ dnsState(u.code, u.time) }}</span>
+        </li>
+      </ul>
+
+      <template v-if="dnsDisabled.length">
+        <p class="note warn">Отключены роутером:</p>
+        <div v-for="d in dnsDisabled" :key="d.url" class="row">
+          <span class="mono">{{ dnsHost(d.url) }}</span>
+          <span class="row-note">
+            {{ fmtAgo(d.ts) }}: {{ d.reason }}<template v-if="d.code">. Сейчас: {{
+              dnsState(d.code) }}</template>
+          </span>
+          <div class="row-actions">
+            <UiButton :busy="busy === `dns:${d.url}`" @click="restoreDns(d.url)">
+              Вернуть в список
+            </UiButton>
+            <UiButton :busy="busy === `dns-forget:${d.url}`" @click="forgetDns(d.url)">
+              Забыть
+            </UiButton>
+          </div>
+        </div>
+      </template>
+
+      <SwitchToggle
+        v-if="geo"
+        v-model="geoEnabled"
+        class="flat"
+        label="Отдельный DNS для ИИ-сервисов"
+        :busy="busy === 'geo'"
+        :hint="`Домены из списка спрашиваются только у ${dnsHost(geo.url)}: он отдаёт адрес своего прокси за границей, и сервисы, закрытые для России, открываются`"
+      />
+
+      <template v-if="geo?.enabled">
+        <p v-if="geo.down" class="note warn">
+          {{ dnsHost(geo.url) }} не отвечает — домены из списка временно идут через
+          обычные серверы. Вернутся сами, когда он оживёт.
+        </p>
+        <p v-else-if="geo.code" class="note faint">
+          {{ dnsHost(geo.url) }}: {{ dnsState(geo.code, geo.time) }}
+        </p>
+
+        <FormField label="Сервер" :hint="`По умолчанию — ${geo.default_url}`">
+          <input v-model="geoUrl" type="url" inputmode="url" autocomplete="off" spellcheck="false" />
+        </FormField>
+        <FormField
+          label="Домены"
+          hint="По одному в строке. Поддомены входят сами: openai.com покрывает и api.openai.com"
+        >
+          <textarea v-model="geoDomainsText" rows="6" spellcheck="false" class="mono" />
+        </FormField>
+        <div class="actions">
+          <UiButton :busy="busy === 'geo-save'" :disabled="!geoDirty" @click="saveGeo">
+            Сохранить
+          </UiButton>
+          <UiButton v-if="geo.custom" :busy="busy === 'geo-reset'" @click="resetGeoDomains">
+            Вернуть встроенный список
+          </UiButton>
+        </div>
+      </template>
+
+      <p class="note faint">
+        Сами серверы меняются в веб-интерфейсе GL.iNet: Network → DNS.
+      </p>
+    </ServicePanel>
+
     <!-- ===== файл подкачки ===== -->
     <ServicePanel
       v-if="swapSupported"
@@ -1746,6 +2025,11 @@ onBeforeUnmount(() => unregister?.());
 }
 .pcheck-state.left {
   color: var(--bad);
+}
+
+.mono {
+  font-family: var(--mono);
+  overflow-wrap: anywhere;
 }
 
 /* ---- движок ---- */

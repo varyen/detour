@@ -161,6 +161,9 @@ PANEL_FILES = [
     (("router_files", "detour-backup.lua"), "usr/share/detour/detour-backup.lua", 0o644),
     (("router_files", "detour-meter"), "usr/sbin/detour-meter", 0o755),
     (("router_files", "detour-offload"), "usr/sbin/detour-offload", 0o755),
+    # Сторож серверов шифрованного DNS GL (dnsproxy): мёртвый DoH-сервер копит
+    # зависшие соединения до OOM — убираем его из списка. Без dnsproxy — no-op.
+    (("router_files", "detour-dnswatch"), "usr/sbin/detour-dnswatch", 0o755),
     # Публикация LAN-сервисов наружу (HTTPS-реверс-прокси на nginx / DNAT через uci).
     (("router_files", "detour-portmap"), "usr/sbin/detour-portmap", 0o755),
     (("router_files", "detour-wan-link"), "usr/sbin/detour-wan-link", 0o755),
@@ -496,7 +499,7 @@ chmod 0755 /etc/init.d/sing-box /etc/init.d/zapret-tpws \\
     /usr/sbin/detour-bootstrap-install \
     /usr/sbin/detour-update /usr/sbin/subscription-refresh \\
     /usr/sbin/vpn-keepalive /usr/sbin/detour-ping /usr/sbin/detour-health \\
-    /usr/sbin/detour-push /usr/sbin/detour-cert /usr/sbin/detour-warp /usr/sbin/detour-meter /usr/sbin/detour-offload /usr/sbin/detour-portmap /usr/sbin/detour-hosts /etc/init.d/detour-hosts \\
+    /usr/sbin/detour-push /usr/sbin/detour-cert /usr/sbin/detour-warp /usr/sbin/detour-meter /usr/sbin/detour-offload /usr/sbin/detour-dnswatch /usr/sbin/detour-portmap /usr/sbin/detour-hosts /etc/init.d/detour-hosts \\
     /usr/sbin/detour-rulist /usr/sbin/detour-torrent /usr/sbin/detour-filter \\
     /usr/sbin/detour-bypass /etc/init.d/detour-bypass /usr/sbin/detour-power \\
     /usr/sbin/detour-logbridge /etc/init.d/detour-logbridge \\
@@ -637,7 +640,7 @@ fi
 # AUTO_CHECK=0 in update.conf. The toggle survives upgrades — prerm strips the
 # cron line and we re-add it here unless explicitly disabled.
 AUTO_CHECK=$(sed -n 's/^AUTO_CHECK=//p' /etc/detour/update.conf 2>/dev/null | tail -1)
-( crontab -l 2>/dev/null | grep -v 'detour-update' | grep -v 'proxy-admin-update' | grep -v 'subscription-refresh' | grep -v 'vpn-keepalive' | grep -v 'detour-ping' | grep -v 'detour-health' | grep -v 'detour-hosts' | grep -v 'detour-offload' | grep -v 'detour-wan-link' | grep -v 'detour-rulist' | grep -v 'detour-geo' | grep -v 'detour-ddns' | grep -v 'detour-rtun' | grep -v 'detour-trafficlog' | grep -v 'detour-torrent' | grep -v 'detour-filter' | grep -v 'detour-server' | grep -v 'detour-plugin'
+( crontab -l 2>/dev/null | grep -v 'detour-update' | grep -v 'proxy-admin-update' | grep -v 'subscription-refresh' | grep -v 'vpn-keepalive' | grep -v 'detour-ping' | grep -v 'detour-health' | grep -v 'detour-hosts' | grep -v 'detour-offload' | grep -v 'detour-dnswatch' | grep -v 'detour-wan-link' | grep -v 'detour-rulist' | grep -v 'detour-geo' | grep -v 'detour-ddns' | grep -v 'detour-rtun' | grep -v 'detour-trafficlog' | grep -v 'detour-torrent' | grep -v 'detour-filter' | grep -v 'detour-server' | grep -v 'detour-plugin'
   [ "$AUTO_CHECK" = "0" ] || echo "0 */6 * * * /usr/sbin/detour-update check-all >/var/log/detour-update.log 2>&1"
   echo "17 * * * * /usr/sbin/subscription-refresh >/var/log/subscription-refresh.log 2>&1"
   echo "*/5 * * * * /usr/sbin/vpn-keepalive >/dev/null 2>&1"
@@ -680,6 +683,8 @@ AUTO_CHECK=$(sed -n 's/^AUTO_CHECK=//p' /etc/detour/update.conf 2>/dev/null | ta
   # wedged NSS/PPE accelerator (LAN<->WAN forwarding fell to the CPU → ~100 Mbit until a
   # reboot) and recovers it in place. Mode lives in /etc/detour/offload.conf (default auto).
   echo "* * * * * /usr/sbin/detour-offload tick >/dev/null 2>&1"
+  # Сторож DoH-серверов dnsproxy GL: нет dnsproxy или DNS не в режиме «secure» → выход сразу.
+  echo "* * * * * /usr/sbin/detour-dnswatch tick >/dev/null 2>&1"
     # WAN PHY watchdog — warns when the physical uplink negotiated below 1 Gbps.
     # This is a cable/peer-port/copper-path problem; unlike offload, no software kick fixes it.
     echo "* * * * * /usr/sbin/detour-wan-link tick >/dev/null 2>&1"
@@ -770,6 +775,7 @@ crontab -l 2>/dev/null | grep -v 'detour-update' \\
                       | grep -v 'detour-health' \\
                       | grep -v 'detour-hosts' \\
                       | grep -v 'detour-offload' \\
+                      | grep -v 'detour-dnswatch' \\
                       | grep -v 'detour-wan-link' \\
                       | grep -v 'detour-rulist' \\
                       | grep -v 'detour-geo' \\

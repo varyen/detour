@@ -6,6 +6,8 @@ import type {
   PubProto,
   RtunStatus,
   CertStatus,
+  DnswatchMode,
+  DnswatchStatus,
   EngineConfig,
   EngineMode,
   OffloadStatus,
@@ -192,6 +194,20 @@ export const services = {
     requestJson<OffloadStatus>("offload_set", { body: { mode } }),
   offloadKick: () =>
     requestJson<OffloadStatus>("offload_kick", { method: "POST", timeoutMs: 90_000 }),
+
+  /* --- сторож серверов шифрованного DNS (только где есть dnsproxy GL) --- */
+  dnswatchStatus: () => requestJsonTolerant<DnswatchStatus>("dnswatch_status"),
+  dnswatchSet: (patch: { mode?: DnswatchMode; fails?: number; geo?: boolean; geo_url?: string }) =>
+    requestJson<DnswatchStatus>("dnswatch_set", { body: patch, timeoutMs: 30_000 }),
+  dnswatchGeoDomains: (domains: string[] | "default") =>
+    requestJson<DnswatchStatus>("dnswatch_geo_domains", {
+      body: domains === "default" ? { default: true } : { domains: domains.join(" ") },
+      timeoutMs: 30_000,
+    }),
+  dnswatchRestore: (url: string) =>
+    requestJson<DnswatchStatus>("dnswatch_restore", { body: { url }, timeoutMs: 30_000 }),
+  dnswatchForget: (url: string) =>
+    requestJson<DnswatchStatus>("dnswatch_forget", { body: { url } }),
 
   /* --- ответ тем же каналом, которым пришёл запрос --- */
   wanpinStatus: () => requestJsonTolerant<WanpinStatus>("wanpin_status"),

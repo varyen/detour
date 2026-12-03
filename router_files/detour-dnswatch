@@ -1,0 +1,453 @@
+#!/bin/sh
+# detour-dnswatch — сторож серверов шифрованного DNS (dnsproxy GL.iNet, DoH).
+#
+# Зачем: dnsproxy в режиме parallel шлёт каждый запрос на все серверы и не закрывает
+# соединения к серверу, который принял TLS, но не отвечает. За полчаса набегает
+# тысяча висящих соединений и ~250 МБ памяти, дальше OOM-killer, тормоза всего
+# роутера и пропадающий DNS (замерено на home 03.12.2026, dns.geohide.ru:444).
+#
+# Раз в минуту пробуем каждый https-сервер DoH-запросом. Сервер, который не ответил
+# FAILS раз подряд, пока другой отвечал, убирается из списка (uci + dnsproxy.yaml)
+# и dnsproxy перезапускается; подписчикам уходит Web Push. Последний рабочий сервер
+# не трогаем никогда, а если молчат все — это сеть, а не сервер, и мы ничего не меняем.
+# Отключённые лежат в dnswatch.disabled, панель возвращает их кнопкой.
+#
+# Только OpenWrt с dnsproxy (GL.iNet «Шифрованный DNS»). На Keenetic DoH живёт внутри
+# NDM, править его отсюда нечем — supported:false.
+#
+# Конфиг: /etc/detour/dnswatch.conf → MODE=auto|notify|off (по умолчанию auto), FAILS=N.
+
+DETOUR_DIR=/etc/detour
+CONF="$DETOUR_DIR/dnswatch.conf"
+DISABLED="$DETOUR_DIR/dnswatch.disabled"
+YAML=/etc/dnsproxy/dnsproxy.yaml
+INITD=/etc/init.d/dnsproxy
+RUN=/var/run/detour-dnswatch
+LOG=/var/log/detour-dnswatch.log
+PUSH_BIN=/usr/sbin/detour-push
+PROBE_TIMEOUT=5
+# DoH-запрос A example.com в wire-формате, base64url
+QUERY=AAABAAABAAAAAAAAB2V4YW1wbGUDY29tAAABAAE
+
+if [ -d /opt/etc/ndm ] || [ -f /opt/etc/detour/platform ]; then
+    export PATH="/opt/bin:/opt/sbin:/usr/bin:/usr/sbin:/bin:/sbin"
+    DETOUR_DIR=/opt/etc/detour
+    CONF="$DETOUR_DIR/dnswatch.conf"
+    DISABLED="$DETOUR_DIR/dnswatch.disabled"
+    YAML=/nonexistent
+    INITD=/nonexistent
+    LOG=/opt/var/log/detour-dnswatch.log
+    PUSH_BIN=/opt/sbin/detour-push
+fi
+
+NOW=$(date +%s 2>/dev/null); [ -z "$NOW" ] && NOW=0
+log() { echo "[$(date 2>/dev/null)] $*" >> "$LOG" 2>/dev/null; }
+json_str() { printf '"%s"' "$(printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | tr -d '\n\r\t')"; }
+push_alert() { [ -x "$PUSH_BIN" ] && "$PUSH_BIN" send "$1" "$2" >/dev/null 2>&1; return 0; }
+
+supported() { [ -f "$YAML" ] && [ -x "$INITD" ]; }
+
+# dnsproxy работает только в режиме GL «secure» (и не ODoH) — иначе сторожить нечего.
+active() {
+    supported || return 1
+    command -v uci >/dev/null 2>&1 || return 0
+    [ "$(uci -q get gl-dns-v2.@dns[0].mode)" = secure ] || return 1
+    [ "$(uci -q get gl-dns-v2.@dns[0].proto)" != odoh ]
+}
+
+get_conf() {  # $1 ключ  $2 по умолчанию
+    _v=""
+    [ -f "$CONF" ] && _v=$(sed -n "s/^$1=//p" "$CONF" 2>/dev/null | tail -1)
+    echo "${_v:-$2}"
+}
+get_mode() {
+    _m=$(get_conf MODE auto)
+    case "$_m" in auto|notify|off) ;; *) _m=auto ;; esac
+    echo "$_m"
+}
+get_fails() {
+    _f=$(get_conf FAILS 5)
+    case "$_f" in ''|*[!0-9]*) _f=5 ;; esac
+    [ "$_f" -lt 2 ] && _f=2
+    echo "$_f"
+}
+
+# Серверы из секции upstream: (без кавычек и правил вида [/домен/]сервер).
+yaml_list() {
+    awk '/^upstream:/{f=1;next} f&&/^[^ \t#-]/{f=0} f&&/^[ \t]*-/{l=$0; sub(/^[ \t]*-[ \t]*/,"",l); sub(/[ \t]+#.*$/,"",l); gsub(/["\047]/,"",l); sub(/[ \t]+$/,"",l); if(l!="" && substr(l,1,1)!="[") print l}' "$YAML" 2>/dev/null
+}
+yaml_remove() {
+    awk -v u="$1" '/^upstream:/{f=1;print;next} f&&/^[^ \t#-]/{f=0} {if(f&&/^[ \t]*-/){l=$0; sub(/^[ \t]*-[ \t]*/,"",l); sub(/[ \t]+#.*$/,"",l); gsub(/["\047]/,"",l); sub(/[ \t]+$/,"",l); if(l==u) next} print}' \
+        "$YAML" > "$YAML.dw" && mv "$YAML.dw" "$YAML"
+}
+
+# ---- гео-DNS: свои домены — только через отдельный сервер ----
+# Сервисы, которые сами закрыты для России (ИИ и т.п.), обходятся DNS-сервером,
+# отдающим для них адрес своего прокси. В режиме parallel такой сервер стоит в
+# общем списке зря: побеждает самый быстрый ответ, и часто это настоящий адрес от
+# Google. Поэтому для этих доменов — отдельное правило dnsproxy «[/домены/]сервер»:
+# они спрашиваются ТОЛЬКО у него. Строка помечена GEO_TAG; GL перегенерирует yaml
+# при сохранении настроек DNS — тик возвращает её. Если сервер молчит FAILS раз
+# подряд, строка снимается (домены идут через общий список) и возвращается, когда
+# он оживёт.
+GEO_TAG='# detour-dnsgeo'
+GEO_LIST="$DETOUR_DIR/dnsgeo.list"
+GEO_DEFAULT_URL=https://free.pereval.top/dns-query
+GEO_DEFAULT_DOMAINS="chatgpt.com openai.com oaistatic.com oaiusercontent.com chat.com sora.com
+anthropic.com claude.ai claude.com
+gemini.google.com aistudio.google.com generativelanguage.googleapis.com alkalimakersuite-pa.clients6.google.com notebooklm.google.com labs.google
+grok.com x.ai perplexity.ai copilot.microsoft.com"
+
+geo_enabled() { [ "$(get_conf GEO 0)" = 1 ]; }
+geo_url() { get_conf GEO_URL "$GEO_DEFAULT_URL"; }
+geo_domains() {
+    if [ -f "$GEO_LIST" ]; then grep -v '^[[:space:]]*$' "$GEO_LIST" 2>/dev/null
+    else printf '%s\n' $GEO_DEFAULT_DOMAINS; fi
+}
+geo_want() {  # строка, которая должна стоять в yaml; пусто — не должна
+    geo_enabled || return 0
+    [ -f "$RUN/geo.down" ] && return 0
+    _d=$(geo_domains | tr '\n' '/' | sed 's#/*$##')
+    [ -n "$_d" ] || return 0
+    printf '  - "[/%s/]%s" %s\n' "$_d" "$(geo_url)" "$GEO_TAG"
+}
+# Ставит/снимает строку по geo_want. Код 0 — yaml изменился.
+geo_sync() {
+    _want=$(geo_want)
+    _have=$(grep -F "$GEO_TAG" "$YAML" 2>/dev/null)
+    [ "$_want" = "$_have" ] && return 1
+    grep -vF "$GEO_TAG" "$YAML" > "$YAML.dw" || true
+    if [ -n "$_want" ]; then
+        awk -v l="$_want" '{print} /^upstream:/{print l}' "$YAML.dw" > "$YAML.dw2" && mv "$YAML.dw2" "$YAML.dw"
+    fi
+    mv "$YAML.dw" "$YAML"
+    return 0
+}
+yaml_add() {
+    yaml_list | grep -qxF "$1" && return 0
+    awk -v u="$1" '{print} /^upstream:/{print "  - " u}' "$YAML" > "$YAML.dw" && mv "$YAML.dw" "$YAML"
+}
+
+# GL пересобирает yaml из uci при любом сохранении настроек DNS — без правки uci
+# мёртвый сервер вернулся бы при следующем нажатии «Применить».
+uci_manual() {
+    command -v uci >/dev/null 2>&1 || return 1
+    [ "$(uci -q get gl-dns-v2.@dns[0].provider)" = manual ]
+}
+uci_remove() {
+    uci_manual || return 0
+    uci -q del_list gl-dns-v2.@dns[0].secure_manual_list="$1"
+    uci -q commit gl-dns-v2
+}
+uci_add() {
+    uci_manual || return 0
+    uci -q get gl-dns-v2.@dns[0].secure_manual_list 2>/dev/null | tr ' ' '\n' | sed "s/^'//;s/'$//" | grep -qxF "$1" && return 0
+    uci -q add_list gl-dns-v2.@dns[0].secure_manual_list="$1"
+    uci -q commit gl-dns-v2
+}
+
+restart_dnsproxy() { "$INITD" restart >/dev/null 2>&1; }
+
+host_of() { printf '%s' "$1" | sed -e 's#^[a-z]*://##' -e 's#[/:].*##'; }
+
+# Печатает «код время»; ok — только 200.
+probe() {
+    case "$1" in https://*) ;; *) echo "skip 0"; return ;; esac
+    _sep='?'; case "$1" in *\?*) _sep='&' ;; esac
+    _r=$(curl -s -m "$PROBE_TIMEOUT" -o /dev/null -H 'accept: application/dns-message' \
+        -w '%{http_code} %{time_total}' "$1${_sep}dns=$QUERY" 2>/dev/null)
+    echo "${_r:-000 $PROBE_TIMEOUT}"
+}
+
+# Пробы всех адресов параллельно: каждая строка результата — «url|код|время».
+probe_all() {
+    _w="$RUN/probe.$$"; rm -rf "$_w"; mkdir -p "$_w"
+    _i=0
+    for _u in "$@"; do
+        _i=$((_i + 1))
+        ( set -- $(probe "$_u"); echo "$_u|$1|$2" > "$_w/$_i" ) &
+    done
+    wait
+    cat "$_w"/* 2>/dev/null
+    rm -rf "$_w"
+}
+
+last_of() { awk -F'|' -v u="$1" '$1==u{print; exit}' "$RUN/last" 2>/dev/null; }
+streak_get() { awk -v u="$1" '$1==u{print $2}' "$RUN/streak" 2>/dev/null | tail -1; }
+streak_set() {
+    { awk -v u="$1" '$1!=u' "$RUN/streak" 2>/dev/null; [ "$2" -gt 0 ] && echo "$1 $2"; } > "$RUN/streak.new"
+    mv "$RUN/streak.new" "$RUN/streak"
+}
+
+disabled_list() { cut -d'|' -f2 "$DISABLED" 2>/dev/null; }
+disabled_add() {
+    mkdir -p "$DETOUR_DIR" 2>/dev/null
+    { grep -vF "|$1|" "$DISABLED" 2>/dev/null; echo "$NOW|$1|$2"; } > "$DISABLED.new"
+    mv "$DISABLED.new" "$DISABLED"
+}
+disabled_del() {
+    [ -f "$DISABLED" ] || return 0
+    grep -vF "|$1|" "$DISABLED" > "$DISABLED.new" 2>/dev/null
+    mv "$DISABLED.new" "$DISABLED"
+    [ -s "$DISABLED" ] || rm -f "$DISABLED"
+}
+
+disable_url() {  # $1 url  $2 причина
+    cp "$YAML" "$YAML.bak-dnswatch" 2>/dev/null
+    yaml_remove "$1"
+    if yaml_list | grep -qxF "$1"; then log "не смог убрать $1 из $YAML"; return 1; fi
+    uci_remove "$1"
+    disabled_add "$1" "$2"
+    restart_dnsproxy
+    log "отключён $1 ($2)"
+}
+
+geo_tick() {  # $1 — код пробы гео-сервера
+    _gu=$(geo_url); _gh=$(host_of "$_gu")
+    if [ "$1" = 200 ]; then
+        streak_set "geo:$_gu" 0; rm -f "$RUN/notified.geo"
+        if [ -f "$RUN/geo.down" ]; then
+            rm -f "$RUN/geo.down"
+            log "гео-DNS $_gu снова отвечает"
+            push_alert "Detour: гео-DNS снова работает" \
+                "$_gh отвечает — домены из списка снова идут через него."
+        fi
+        return
+    fi
+    [ -f "$RUN/geo.down" ] && return
+    _s=$(streak_get "geo:$_gu"); case "$_s" in ''|*[!0-9]*) _s=0 ;; esac
+    _s=$((_s + 1)); streak_set "geo:$_gu" "$_s"
+    [ "$_s" -ge "$FAILS" ] || return
+    if [ "$MODE" = notify ]; then
+        [ -f "$RUN/notified.geo" ] && return
+        touch "$RUN/notified.geo"
+        log "гео-DNS $_gu не отвечает $_s мин, режим notify"
+        push_alert "Detour: гео-DNS не отвечает" \
+            "$_gh молчит $_s мин — домены из списка сейчас не открываются. Выключить: панель → Сервисы → Шифрованный DNS."
+        return
+    fi
+    touch "$RUN/geo.down"
+    log "гео-DNS $_gu не отвечает $_s мин — домены временно через общий список"
+    push_alert "Detour: гео-DNS отключён" \
+        "$_gh не отвечает $_s мин — домены из списка временно идут через обычные серверы. Вернутся сами, когда он оживёт."
+}
+
+tick() {
+    supported || exit 0
+    active || exit 0
+    MODE=$(get_mode)
+    mkdir -p "$RUN"
+    mkdir "$RUN/lock" 2>/dev/null || {
+        # Тик дольше минуты не бывает; лок старше 3 минут — от убитого процесса.
+        _age=$(( NOW - $(date -r "$RUN/lock" +%s 2>/dev/null || echo "$NOW") ))
+        [ "$_age" -gt 180 ] || exit 0
+        rmdir "$RUN/lock" 2>/dev/null; mkdir "$RUN/lock" 2>/dev/null || exit 0
+    }
+    trap 'rmdir "$RUN/lock" 2>/dev/null' EXIT
+
+    # Без присмотра гео-строку всё равно держим на месте (GL мог перегенерировать
+    # yaml), но здоровье сервера не проверяем — значит, и снимать её не за что.
+    if [ "$MODE" = off ]; then
+        rm -f "$RUN/geo.down"
+        geo_sync && restart_dnsproxy
+        exit 0
+    fi
+
+    FAILS=$(get_fails)
+    UPS=$(yaml_list)
+    DIS=$(disabled_list)
+    GEO=""; geo_enabled && GEO=$(geo_url)
+    # shellcheck disable=SC2086
+    probe_all $UPS $DIS $GEO > "$RUN/last.new"
+    echo "$NOW" >> "$RUN/last.new"
+    mv "$RUN/last.new" "$RUN/last"
+
+    _ok=0
+    for _u in $UPS; do
+        _c=$(last_of "$_u" | cut -d'|' -f2)
+        [ "$_c" = 200 ] && _ok=$((_ok + 1))
+    done
+
+    # Молчат все — дело не в сервере. Предупредить один раз за эпизод.
+    _checked=0
+    for _u in $UPS; do case "$_u" in https://*) _checked=$((_checked + 1)) ;; esac; done
+    if [ "$_checked" -gt 0 ] && [ "$_ok" -eq 0 ]; then
+        _a=$(cat "$RUN/allfail" 2>/dev/null); case "$_a" in ''|*[!0-9]*) _a=0 ;; esac
+        _a=$((_a + 1)); echo "$_a" > "$RUN/allfail"
+        if [ "$_a" -eq "$FAILS" ]; then
+            log "не отвечает ни один сервер ($FAILS проверок подряд)"
+            push_alert "Detour: шифрованный DNS не отвечает" \
+                "Ни один DoH-сервер не ответил $FAILS раз подряд. Скорее всего, пропал интернет у провайдера или DoH режется. Серверы не трогаю."
+        fi
+        geo_sync && restart_dnsproxy
+        exit 0
+    fi
+    rm -f "$RUN/allfail"
+
+    if [ -n "$GEO" ]; then geo_tick "$(last_of "$GEO" | cut -d'|' -f2)"
+    else rm -f "$RUN/geo.down"; fi
+    _restarted=0
+
+    for _u in $UPS; do
+        case "$_u" in https://*) ;; *) continue ;; esac
+        _c=$(last_of "$_u" | cut -d'|' -f2)
+        if [ "$_c" = 200 ]; then
+            streak_set "$_u" 0; rm -f "$RUN/notified.$(host_of "$_u")"
+            continue
+        fi
+        _s=$(streak_get "$_u"); case "$_s" in ''|*[!0-9]*) _s=0 ;; esac
+        _s=$((_s + 1)); streak_set "$_u" "$_s"
+        [ "$_s" -ge "$FAILS" ] || continue
+        # Не оставляем dnsproxy без сервера: нужен ещё хотя бы один, ответивший сейчас.
+        [ "$_ok" -ge 1 ] || continue
+        _h=$(host_of "$_u")
+        _why="не отвечает $_s мин (код $_c)"
+        if [ "$MODE" = notify ]; then
+            [ -f "$RUN/notified.$_h" ] && continue
+            touch "$RUN/notified.$_h"
+            log "не отвечает $_u ($_why), режим notify"
+            push_alert "Detour: DNS-сервер не отвечает" \
+                "$_h $_why. Он копит зависшие соединения и съедает память роутера. Убрать его можно в панели: Сервисы → Шифрованный DNS."
+            continue
+        fi
+        geo_sync
+        if disable_url "$_u" "$_why"; then
+            _restarted=1
+            streak_set "$_u" 0
+            push_alert "Detour: DNS-сервер отключён" \
+                "$_h $_why — убран из шифрованного DNS, остальные серверы работают. Вернуть: панель → Сервисы → Шифрованный DNS."
+        fi
+        # За тик — не больше одного отключения: следующий тик посчитает заново.
+        break
+    done
+    if geo_sync && [ "$_restarted" = 0 ]; then restart_dnsproxy; fi
+}
+
+status() {
+    _sup=false; supported && _sup=true
+    _act=false; active && _act=true
+    _ts=$(tail -1 "$RUN/last" 2>/dev/null); case "$_ts" in ''|*[!0-9]*) _ts=0 ;; esac
+    printf '{"ok":true,"supported":%s,"active":%s,"mode":%s,"fails":%s,"last_ts":%s,"upstreams":[' \
+        "$_sup" "$_act" "$(json_str "$(get_mode)")" "$(get_fails)" "$_ts"
+    _first=1
+    for _u in $(yaml_list); do
+        _l=$(last_of "$_u")
+        _c=$(echo "$_l" | cut -d'|' -f2); _t=$(echo "$_l" | cut -d'|' -f3)
+        _s=$(streak_get "$_u"); case "$_s" in ''|*[!0-9]*) _s=0 ;; esac
+        [ "$_first" = 1 ] || printf ','; _first=0
+        printf '{"url":%s,"code":%s,"time":%s,"streak":%s}' \
+            "$(json_str "$_u")" "$(json_str "$_c")" "$(json_str "$_t")" "$_s"
+    done
+    printf '],"disabled":['
+    _first=1
+    if [ -f "$DISABLED" ]; then
+        while IFS='|' read -r _dts _u _why; do
+            [ -n "$_u" ] || continue
+            _l=$(last_of "$_u")
+            _c=$(echo "$_l" | cut -d'|' -f2)
+            case "$_dts" in ''|*[!0-9]*) _dts=0 ;; esac
+            [ "$_first" = 1 ] || printf ','; _first=0
+            printf '{"url":%s,"ts":%s,"reason":%s,"code":%s}' \
+                "$(json_str "$_u")" "$_dts" "$(json_str "$_why")" "$(json_str "$_c")"
+        done < "$DISABLED"
+    fi
+    _gu=$(geo_url)
+    _l=$(last_of "$_gu")
+    _c=$(echo "$_l" | cut -d'|' -f2); _t=$(echo "$_l" | cut -d'|' -f3)
+    _ge=false; geo_enabled && _ge=true
+    _gd=false; [ -f "$RUN/geo.down" ] && _gd=true
+    _ga=false; grep -qF "$GEO_TAG" "$YAML" 2>/dev/null && _ga=true
+    _gs=$(streak_get "geo:$_gu"); case "$_gs" in ''|*[!0-9]*) _gs=0 ;; esac
+    _gc=false; [ -f "$GEO_LIST" ] && _gc=true
+    printf '],"geo":{"enabled":%s,"url":%s,"default_url":%s,"applied":%s,"down":%s,"code":%s,"time":%s,"streak":%s,"custom":%s,"domains":[' \
+        "$_ge" "$(json_str "$_gu")" "$(json_str "$GEO_DEFAULT_URL")" "$_ga" "$_gd" "$(json_str "$_c")" "$(json_str "$_t")" "$_gs" "$_gc"
+    _first=1
+    for _d in $(geo_domains); do
+        [ "$_first" = 1 ] || printf ','; _first=0
+        printf '%s' "$(json_str "$_d")"
+    done
+    printf ']}}\n'
+}
+
+write_conf() {  # MODE FAILS GEO GEO_URL
+    mkdir -p "$DETOUR_DIR" 2>/dev/null
+    printf 'MODE=%s\nFAILS=%s\nGEO=%s\nGEO_URL=%s\n' "$1" "$2" "$3" "$4" > "$CONF.new" && mv "$CONF.new" "$CONF"
+}
+
+# Применить гео-строку сразу, а не ждать тика: человек нажал кнопку в панели.
+geo_apply_now() {
+    active || return 0
+    mkdir -p "$RUN"
+    rm -f "$RUN/geo.down"
+    geo_sync && restart_dnsproxy
+    return 0
+}
+
+err() { printf '{"ok":false,"error":%s}\n' "$(json_str "$1")"; exit 0; }
+
+case "${1:-tick}" in
+tick) tick ;;
+status) status ;;
+restore)
+    supported || err "на этой платформе нет dnsproxy"
+    _u="$2"; disabled_list | grep -qxF "$_u" || err "такого отключённого сервера нет"
+    yaml_add "$_u"; uci_add "$_u"; disabled_del "$_u"
+    mkdir -p "$RUN"; streak_set "$_u" 0
+    restart_dnsproxy
+    log "возвращён $_u вручную"
+    status
+    ;;
+forget)
+    _u="$2"; disabled_list | grep -qxF "$_u" || err "такого отключённого сервера нет"
+    disabled_del "$_u"
+    status
+    ;;
+set)
+    shift
+    _mode=$(get_mode); _fails=$(get_fails)
+    _geo=$(get_conf GEO 0); _gurl=$(geo_url)
+    for _kv in "$@"; do
+        case "$_kv" in
+            mode=auto|mode=notify|mode=off) _mode=${_kv#mode=} ;;
+            fails=*) _f=${_kv#fails=}; case "$_f" in ''|*[!0-9]*) err "fails — число" ;; esac
+                     [ "$_f" -ge 2 ] && [ "$_f" -le 60 ] || err "fails — от 2 до 60"; _fails=$_f ;;
+            geo=0|geo=1) _geo=${_kv#geo=} ;;
+            geo_url=*) _g=${_kv#geo_url=}
+                       case "$_g" in https://?*) ;; *) err "адрес гео-DNS должен начинаться с https://" ;; esac
+                       case "$_g" in *[!A-Za-z0-9._~:/%+-]*) err "в адресе гео-DNS недопустимые символы" ;; esac
+                       _gurl=$_g ;;
+            *) err "неизвестный параметр: $_kv" ;;
+        esac
+    done
+    write_conf "$_mode" "$_fails" "$_geo" "$_gurl"
+    geo_apply_now
+    status
+    ;;
+geo-domains)
+    # Список доменов — со stdin, по одному в строке (или через пробел/запятую).
+    # «--default» — вернуть встроенный список ИИ-сервисов.
+    if [ "$2" = --default ]; then
+        rm -f "$GEO_LIST"
+    else
+        _out=""; _bad=""
+        for _d in $(tr 'A-Z' 'a-z' | tr ',; \t' '\n\n\n\n' | sed -e 's#^[a-z]*://##' -e 's#/.*##'); do
+            _d=${_d#\*.}; _d=${_d#.}
+            case "$_d" in
+                *[!a-z0-9.-]*|.*|*.|*..*|'') _bad="$_bad $_d"; continue ;;
+                *.*) ;;
+                *) _bad="$_bad $_d"; continue ;;
+            esac
+            _out="$_out
+$_d"
+        done
+        [ -z "$_bad" ] || err "не похоже на домен:$_bad"
+        _out=$(printf '%s\n' "$_out" | grep -v '^$' | awk '!s[$0]++')
+        [ -n "$_out" ] || err "список доменов пуст"
+        mkdir -p "$DETOUR_DIR" 2>/dev/null
+        printf '%s\n' "$_out" > "$GEO_LIST.new" && mv "$GEO_LIST.new" "$GEO_LIST"
+    fi
+    geo_apply_now
+    status
+    ;;
+*) echo "usage: detour-dnswatch {tick|status|restore <url>|forget <url>|set mode=… fails=N geo=0|1 geo_url=…|geo-domains [--default] <stdin}" >&2; exit 2 ;;
+esac

@@ -107,6 +107,7 @@ CERT_BIN="/usr/sbin/detour-cert"            # Let's Encrypt helper (acme.sh) —
 CERT_STATE="/var/state/detour-cert.json"    # cert issue/renew status (written by detour-cert)
 DDNS_BIN="/usr/sbin/detour-ddns"            # бесплатное динамическое имя (DuckDNS / deSEC)
 OFFLOAD_BIN="/usr/sbin/detour-offload"      # QCA HW-offload watchdog/recovery — backs the offload_* actions
+DNSWATCH_BIN="/usr/sbin/detour-dnswatch"    # сторож DoH-серверов dnsproxy GL — dnswatch_*
 PORTMAP_BIN="/usr/sbin/detour-portmap"      # публикация внутренних сервисов наружу — backs the portmap_* actions
 WANLINK_BIN="/usr/sbin/detour-wan-link"     # WAN PHY/link-speed monitor — warns on 100M negotiation (not offload-related)
 WANPIN_BIN="/usr/sbin/detour-wanpin"        # reply-routing по аплинкам — ответ уходит тем каналом, которым пришёл запрос
@@ -255,6 +256,7 @@ if [ -d /opt/etc/ndm ] || [ -f /opt/etc/detour/platform ]; then
     CERT_STATE="$OPT/var/state/detour-cert.json"
     DDNS_BIN="$OPT/sbin/detour-ddns"
     OFFLOAD_BIN="$OPT/sbin/detour-offload"   # QCA-only; no-op on Keenetic (no NSS accelerator)
+    DNSWATCH_BIN="$OPT/sbin/detour-dnswatch" # не ставится: DoH на Keenetic живёт в NDM
     PORTMAP_BIN="$OPT/sbin/detour-portmap"
     WANLINK_BIN="$OPT/sbin/detour-wan-link"
     WANPIN_BIN="$OPT/sbin/detour-wanpin"
@@ -6380,6 +6382,51 @@ offload_kick)
     if [ "$REQUEST_METHOD" != "POST" ]; then json_err "POST required"; exit 0; fi
     [ -x "$OFFLOAD_BIN" ] || { json_err "not supported on this platform"; exit 0; }
     "$OFFLOAD_BIN" kick
+    ;;
+
+# ==================== СТОРОЖ ШИФРОВАННОГО DNS (dnsproxy GL) ====================
+# Мёртвый DoH-сервер в режиме parallel копит зависшие соединения, dnsproxy пухнет
+# до OOM. detour-dnswatch убирает такой сервер из списка; здесь панель показывает
+# состояние и возвращает отключённые. Без dnsproxy (Keenetic, чистая OpenWrt) —
+# supported:false, раздел в панели скрыт.
+dnswatch_status)
+    if [ -x "$DNSWATCH_BIN" ]; then "$DNSWATCH_BIN" status
+    else printf '{"ok":true,"supported":false}'; fi
+    ;;
+
+dnswatch_set|dnswatch_restore|dnswatch_forget)
+    if [ "$REQUEST_METHOD" != "POST" ]; then json_err "POST required"; exit 0; fi
+    [ -x "$DNSWATCH_BIN" ] || { json_err "недоступно на этой платформе"; exit 0; }
+    if [ "$ACTION" = dnswatch_set ]; then
+        DWM=$(printf '%s' "$POST_DATA" | sed -n 's/.*"mode"[[:space:]]*:[[:space:]]*"\([a-z]*\)".*/\1/p' | head -1)
+        DWF=$(printf '%s' "$POST_DATA" | sed -n 's/.*"fails"[[:space:]]*:[[:space:]]*\([0-9]*\).*/\1/p' | head -1)
+        DWG=$(printf '%s' "$POST_DATA" | sed -n 's/.*"geo"[[:space:]]*:[[:space:]]*\([a-z]*\).*/\1/p' | head -1)
+        DWGU=$(printf '%s' "$POST_DATA" | sed -n 's/.*"geo_url"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1 | sed 's#\\/#/#g')
+        set --
+        [ -n "$DWM" ] && set -- "$@" "mode=$DWM"
+        [ -n "$DWF" ] && set -- "$@" "fails=$DWF"
+        [ "$DWG" = true ] && set -- "$@" "geo=1"
+        [ "$DWG" = false ] && set -- "$@" "geo=0"
+        [ -n "$DWGU" ] && set -- "$@" "geo_url=$DWGU"
+        "$DNSWATCH_BIN" set "$@"
+    else
+        DWU=$(printf '%s' "$POST_DATA" | sed -n 's/.*"url"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1 | sed 's#\\/#/#g')
+        case "$DWU" in https://*) ;; *) json_err "bad url"; exit 0 ;; esac
+        case "$DWU" in *[!A-Za-z0-9._~:/?\&=%+-]*) json_err "bad url"; exit 0 ;; esac
+        "$DNSWATCH_BIN" "${ACTION#dnswatch_}" "$DWU"
+    fi
+    ;;
+
+# Домены гео-DNS: {"domains":"a.com b.com"} (через пробел/запятую) или {"default":true}.
+dnswatch_geo_domains)
+    if [ "$REQUEST_METHOD" != "POST" ]; then json_err "POST required"; exit 0; fi
+    [ -x "$DNSWATCH_BIN" ] || { json_err "недоступно на этой платформе"; exit 0; }
+    if printf '%s' "$POST_DATA" | grep -q '"default"[[:space:]]*:[[:space:]]*true'; then
+        "$DNSWATCH_BIN" geo-domains --default
+    else
+        printf '%s' "$POST_DATA" | sed -n 's/.*"domains"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1 \
+            | sed 's#\\n# #g; s#\\/#/#g' | "$DNSWATCH_BIN" geo-domains
+    fi
     ;;
 
 # ==================== АПЛИНКИ: ответ тем же каналом ====================

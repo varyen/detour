@@ -912,6 +912,52 @@ export interface OffloadStatus {
   state?: string;
 }
 
+export type DnswatchMode = "auto" | "notify" | "off";
+
+/* Сторож серверов шифрованного DNS (dnsproxy GL.iNet). code — HTTP-код последней
+   пробы ("000" — нет ответа за 5 с), time — секунды строкой, как отдаёт curl. */
+export interface DnswatchUpstream {
+  url: string;
+  code?: string;
+  time?: string;
+  streak?: number;
+}
+
+export interface DnswatchDisabled {
+  url: string;
+  ts: number;
+  reason?: string;
+  code?: string;
+}
+
+export interface DnswatchStatus {
+  ok: boolean;
+  supported: boolean;
+  active?: boolean;
+  mode?: DnswatchMode;
+  fails?: number;
+  last_ts?: number;
+  upstreams?: DnswatchUpstream[];
+  disabled?: DnswatchDisabled[];
+  geo?: DnswatchGeo;
+}
+
+/* Гео-DNS: домены из списка спрашиваются только у отдельного сервера.
+   applied — строка стоит в конфиге dnsproxy; down — сервер молчит, домены
+   временно идут через общий список; custom — список свой, а не встроенный. */
+export interface DnswatchGeo {
+  enabled: boolean;
+  url: string;
+  default_url?: string;
+  applied?: boolean;
+  down?: boolean;
+  code?: string;
+  time?: string;
+  streak?: number;
+  custom?: boolean;
+  domains?: string[];
+}
+
 export type WanpinMode = "auto" | "on" | "off";
 
 /* Привязка входящих соединений к каналу, которым они пришли. Отдельный запрос,
