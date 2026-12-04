@@ -165,6 +165,50 @@ acme_account_exists() {
     return 1
 }
 
+# Есть ли у acme.sh сохранённое состояние домена (без него --renew бессилен).
+acme_has_domain() {  # $1 domain
+    _ah=$(find_acme) || return 1
+    _ah=$(dirname "$_ah")
+    [ -f "$_ah/$1_ecc/$1.conf" ] || [ -f "$_ah/$1/$1.conf" ]
+}
+
+# Продлеваем за 30 дней до конца (acme.sh по умолчанию — за ~30, LE выдаёт на 90).
+RENEW_DAYS=30
+ALERT_DAYS=14
+push_bin() {
+    for _p in /usr/sbin/detour-push /opt/sbin/detour-push; do
+        [ -x "$_p" ] && { echo "$_p"; return 0; }
+    done
+    return 1
+}
+cert_alert() {  # $1 title, $2 body — не чаще раза в сутки
+    _pb=$(push_bin) || return 0
+    _mark=/tmp/detour-cert.alerted
+    [ -f "$_mark" ] && [ $(( NOW - $(cat "$_mark" 2>/dev/null || echo 0) )) -lt 82800 ] && return 0
+    echo "$NOW" > "$_mark"
+    "$_pb" send "$1" "$2" >/dev/null 2>&1
+    return 0
+}
+cert_days_left() {  # → число дней до истечения файла в CERT_DIR, или пусто
+    [ -n "$CERT_DIR" ] && [ -f "$CERT_DIR/fullchain.pem" ] || return 0
+    _d=0
+    while [ "$_d" -lt 120 ]; do
+        openssl x509 -checkend $((_d * 86400)) -noout -in "$CERT_DIR/fullchain.pem" >/dev/null 2>&1 || break
+        _d=$((_d + 1))
+    done
+    echo $((_d - 1))
+}
+cert_alert_failed() {
+    _left=$(cert_days_left); _when=""
+    case "$_left" in -*) _when=", сертификат уже истёк" ;; ?*) _when=", осталось дней: $_left" ;; esac
+    cert_alert "Сертификат не продлился" "${PANEL_HOST:-$DOMAIN}: продление не удалось$_when. Подробности — $LOG"
+}
+cert_alert_expiring() {
+    _left=$(cert_days_left)
+    [ -n "$_left" ] && [ "$_left" -lt "$ALERT_DAYS" ] || return 0
+    cert_alert "Сертификат скоро истечёт" "${PANEL_HOST:-$DOMAIN}: осталось дней: $_left, автопродление не сработало"
+}
+
 ensure_acme() {
     _a=$(find_acme) && { echo "$_a"; return 0; }
     log "acme.sh not found — installing"
@@ -176,7 +220,12 @@ ensure_acme() {
     elif [ "$PLATFORM" = keenetic ]; then
         opkg update >/dev/null 2>&1; opkg install acme.sh >/dev/null 2>&1
     else
-        opkg update >/dev/null 2>&1; opkg install acme >/dev/null 2>&1
+        # Сначала официальный установщик: он кладёт acme.sh вместе с dnsapi в
+        # /root/.acme.sh (это в keeplist). Пакет `acme` из фида старее, тянет
+        # обёртку acme-common со своим сервисом и без dnsapi DNS-01 не умеет.
+        command -v curl >/dev/null 2>&1 && curl -fsS https://get.acme.sh | sh >/dev/null 2>&1
+        _a=$(find_acme) && { echo "$_a"; return 0; }
+        opkg update >/dev/null 2>&1; opkg install acme acme-acmesh-dnsapi >/dev/null 2>&1
     fi
     _a=$(find_acme) && { echo "$_a"; return 0; }
     # last resort: official installer (needs curl + internet)
@@ -723,10 +772,6 @@ issue|issue-dns)
         valid_email "$EMAIL_IN" || { write_state error "bad email"; echo "bad email" >&2; exit 2; }
     else
         EMAIL_IN=""
-        acme_account_exists || {
-            write_state error "укажите e-mail — Let's Encrypt требует контакт при первой регистрации"
-            echo "email required for the first registration" >&2; exit 2
-        }
     fi
     write_state issuing ""
     log "$CMD $DOMAIN_IN$ALTS ($EMAIL_IN)${LE_STAGING:+ [staging]}"
@@ -742,6 +787,10 @@ issue|issue-dns)
         # а не у того CA, где потом выпускает, — и этот запрос может висеть вечно.
         "$ACME" --register-account --server "$LE_SERVER" -m "$EMAIL_IN" >/dev/null 2>&1 || \
             "$ACME" --update-account --server "$LE_SERVER" -m "$EMAIL_IN" >/dev/null 2>&1 || true
+    elif ! acme_account_exists; then
+        # Let's Encrypt принимает аккаунт без контакта. Требовать e-mail здесь нельзя:
+        # самовосстановление в renew перевыпускает без участия человека.
+        "$ACME" --register-account --server "$LE_SERVER" >/dev/null 2>&1 || true
     fi
 
     H80=$(http80_server)
@@ -870,7 +919,31 @@ EOF
     ;;
 
 renew)
-    ACME=$(find_acme) || { log "renew: acme.sh not found"; exit 1; }
+    [ -f "$CERT_CONF" ] && . "$CERT_CONF" 2>/dev/null
+    # Прошивка GL (sysupgrade с сохранением настроек) переносит только keeplist, а
+    # домашний каталог acme.sh туда раньше не входил: после 4.10.1 acme.sh пропал,
+    # продление два месяца молча падало с «not found», и сертификат истёк. Поэтому
+    # пропавший acme.sh (или потерянное им состояние домена) — не ошибка, а повод
+    # поставить его заново и перевыпустить по сохранённому cert.conf.
+    if [ -n "$DOMAIN" ] && [ -n "$CERT_DIR" ] && ! acme_has_domain "$DOMAIN"; then
+        log "renew: acme.sh or its state for $DOMAIN is gone — re-issuing"
+        if [ "$CHALLENGE" = dns-01 ]; then
+            set -f
+            _names=""
+            for _n in $PANEL_HOST $DOMAIN $ALT_DOMAINS; do
+                case " $_names " in *" $_n "*) ;; *) _names="$_names $_n" ;; esac
+            done
+            set -- $_names
+            _first="$1"; shift
+            "$0" issue-dns "$_first" "${EMAIL:--}" "$@"
+        else
+            "$0" issue "${PANEL_HOST:-$DOMAIN}" "${EMAIL:--}"
+        fi
+        _rc=$?
+        [ "$_rc" = 0 ] || cert_alert_failed
+        exit "$_rc"
+    fi
+    ACME=$(find_acme) || { log "renew: acme.sh not found"; cert_alert_failed; exit 1; }
     # Re-assert the challenge webroot BEFORE renewing. Issuance left one behind, but
     # ACME_WEBROOT lives under /var — a symlink to /tmp on OpenWrt — so a reboot
     # silently deletes it and every later renewal fails the HTTP-01 check with no
@@ -918,14 +991,31 @@ renew)
                 --reloadcmd "$RELOAD_CMD" >>"$LOG" 2>&1 || \
                 log "renew: could not refresh the install hook for $DOMAIN"
         fi
+        # acme.sh решает «пора ли» по своему Le_NextRenewTime. Если тот разошёлся с
+        # реальным файлом (серт ставили руками, каталог переезжал), acme годами
+        # отвечает «не пора», пока файл в CERT_DIR истекает. Судим по самому файлу.
+        if [ -n "$CERT_DIR" ] && [ -f "$CERT_DIR/fullchain.pem" ] && \
+           ! openssl x509 -checkend $((RENEW_DAYS * 86400)) -noout -in "$CERT_DIR/fullchain.pem" >/dev/null 2>&1; then
+            log "renew: $CERT_DIR/fullchain.pem expires within $RENEW_DAYS days — forcing"
+            if [ "$CHALLENGE" = dns-01 ]; then
+                export_dns_creds >/dev/null 2>&1
+                "$ACME" --renew --force --ecc -d "$DOMAIN" >>"$LOG" 2>&1 || RENEW_RC=$?
+            else
+                "$ACME" --renew --force --ecc -d "$DOMAIN" ${WEBROOT:+-w "$WEBROOT"} >>"$LOG" 2>&1 || RENEW_RC=$?
+            fi
+        fi
+    fi
+    if [ "$RENEW_RC" = 0 ] || [ "$RENEW_RC" = 2 ]; then
         write_state ok ""
         log "renew run (rc=$RENEW_RC)"
+        cert_alert_expiring
     else
         # Never report success on a failed renewal: the panel's cert chip and the
         # "last_result" in the status modal are the ONLY place a silent expiry would
         # have shown up, and blanket-ok is why this went unnoticed for weeks.
         write_state error "renewal failed — see $LOG"
         log "renew FAILED"
+        cert_alert_failed
         exit 1
     fi
     ;;

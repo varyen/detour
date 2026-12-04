@@ -451,6 +451,7 @@ $BEGIN
 /etc/zapret-tpws.conf
 /etc/zapret-tpws/domains.list
 /etc/uci-defaults/99-detour-restore
+/root/.acme.sh/
 $END
 KEEP
 mv "$SYSUP.new" "$SYSUP"
