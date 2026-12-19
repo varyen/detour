@@ -1,0 +1,90 @@
+Package: detour-awg-go
+Version: 1.0.1-1
+Source: https://github.com/varyen/detour
+License: GPL-3.0-or-later
+Section: net
+Priority: optional
+Maintainer: Maintainer <you@example.com>
+Architecture: all
+Installed-Size: 3670178
+Description: Userspace AmneziaWG (amneziawg-go + awg subset) for the Detour VPN server on OpenWrt without kmod-amneziawg. (1.0.1-1)
+Filename: detour-awg-go_1.0.1-1_all.ipk
+Size: 1478230
+MD5Sum: 70e07841661fc9455bc6b30b24007b01
+SHA256sum: 7e7ed59a898622c776444ac6248af91ab798e407259342da0b1a13da87656193
+
+Package: mihomo
+Version: 1.19.35-1
+Source: https://github.com/varyen/detour
+License: GPL-3.0-or-later
+Section: net
+Priority: optional
+Maintainer: Maintainer <you@example.com>
+Architecture: all
+Installed-Size: 57344126
+Description: mihomo (MetaCubeX, Clash.Meta core). Detour feed build - sidecar for AmneziaWG profiles (sing-box has no AmneziaWG). (1.19.35-1)
+Filename: mihomo_1.19.35-1_all.ipk
+Size: 20510233
+MD5Sum: 5fa551e9acff2e90e0c9dd6ece54a349
+SHA256sum: df51aa1cd17e6f8dee7bd1f42b4aeae1e6acb5074a2605ff551425514c094372
+
+Package: nfqws2
+Version: 1.0.9-1
+Source: https://github.com/varyen/detour
+License: GPL-3.0-or-later
+Section: net
+Priority: optional
+Maintainer: Maintainer <you@example.com>
+Architecture: all
+Installed-Size: 494439
+Description: zapret2 nfqws2 NFQUEUE DPI-bypass engine + LuaJIT desync scripts (bol-van/zapret2). Optional — used by zapret2 mode. (1.0.9-1)
+Filename: nfqws2_1.0.9-1_all.ipk
+Size: 360010
+MD5Sum: 5e7bc53ad45577a3c1f81e2c7c1afe7b
+SHA256sum: fce3c110e0cce7c50d5982c54f481b14ba06f29e9a8832e68239dd1ec6d79483
+
+Package: sing-box
+Version: 1.14.10-1
+Source: https://github.com/varyen/detour
+License: GPL-3.0-or-later
+Section: net
+Priority: optional
+Maintainer: Maintainer <you@example.com>
+Architecture: all
+Installed-Size: 79117288
+Description: sing-box universal proxy platform. Detour feed build for OpenWrt/GL.iNet (the distro feed is stuck on 1.8.x). (1.14.10-1)
+Filename: sing-box_1.14.10-1_all.ipk
+Size: 28248606
+MD5Sum: 35a8e956f9eee6ea79a4fa75aecb24c5
+SHA256sum: af6604c5dbbc59829f66d432073bc0a36ac0c480c605968c1982cf9352899281
+
+Package: tpws-zapret
+Version: 72.13-1
+Source: https://github.com/varyen/detour
+License: GPL-3.0-or-later
+Section: net
+Priority: optional
+Maintainer: Maintainer <you@example.com>
+Architecture: all
+Installed-Size: 110488
+Description: zapret tpws transparent DPI-bypass proxy (bol-van/zapret). Detour feed build — zapret is in no opkg feed. (72.13-1)
+Filename: tpws-zapret_72.13-1_all.ipk
+Size: 110732
+MD5Sum: ee78ae6c75d38ec688af86670c12740e
+SHA256sum: 439094d6ae6f3703a151c3a74183db6ec43558d3fdd36bf69e2c03c4a5dfc8f0
+
+Package: xray-detour
+Version: 26.3.27-1
+Source: https://github.com/varyen/detour
+License: GPL-3.0-or-later
+Section: net
+Priority: optional
+Maintainer: Maintainer <you@example.com>
+Architecture: all
+Installed-Size: 34209918
+Description: Xray-core (XTLS) as xray-detour. Detour feed build - VLESS xhttp inbound of the Detour VPN server (sing-box has no xhttp). (26.3.27-1)
+Filename: xray-detour_26.3.27-1_all.ipk
+Size: 12118882
+MD5Sum: 87272c76ea052158599bbffa113d4464
+SHA256sum: 4a751f0079fe18008f3291e18324364b5d9c0d3dd44ad57a1bd51482cc9582d7
+
