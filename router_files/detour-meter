@@ -8,11 +8,24 @@
 # RETURN. Даже если она сломается, маршрутизация не изменится.
 #
 # КАК СЧИТАЕТСЯ:
-#   через VPN     — байты, у которых адрес назначения (исходящие) или источника
-#                   (входящие) лежит в ipset'ах sing-box;
-#   обход DPI     — то же для ipset'а zapret;
+#   через VPN     — байты САМОГО ТУННЕЛЯ: трафик роутера к серверам VPN и от них
+#                   (mangle OUTPUT/INPUT, наборы singbox_vpnservers и
+#                   detour_meter_ep). Только если движок запущен, иначе ноль;
+#   обход DPI     — байты, у которых адрес назначения (исходящие) или источника
+#                   (входящие) лежит в ipset'е zapret. Только если zapret запущен;
 #   всего         — счётчики WAN-интерфейса из /proc/net/dev (точные и дешёвые);
 #   напрямую      — «всего» минус две ленты выше, но не меньше нуля;
+#
+# ПОЧЕМУ VPN — ПО ТУННЕЛЮ, А НЕ ПО НАБОРАМ sing-box. До 2.24.2 лента VPN была
+# либо суммой по наборам sing-box на стороне LAN (режим списка), либо остатком
+# «всё минус белый список» (режим «всё, кроме»). Оба способа врали:
+#   - ответ sing-box клиенту уходит через OUTPUT, а не PREROUTING, поэтому в
+#     режиме списка скачанное через VPN не считалось вовсе и ложилось в «Напрямую»
+#     (на home: 39 ГБ отдано против 14 МБ принято);
+#   - в режиме «всё, кроме» в остаток, то есть в VPN, попадали IPv6, трафик
+#     самого роутера, устройства «мимо VPN» и вообще ВСЁ при выключенном VPN.
+# Туннель же измерим однозначно: что роутер послал серверу VPN и принял от него —
+# то и прошло через VPN, в любом режиме, с любой схемой устройств и маршрутов.
 #   приём/передача — оттуда же (rx и tx интерфейса), в разбивке по лентам их
 #                   нет и быть не может: см. комментарий у d_rx в read_counters.
 #
@@ -41,12 +54,17 @@ fi
 STATE=/tmp/detour-meter.state
 CHAIN_UP=DETOUR_METER_UP
 CHAIN_DOWN=DETOUR_METER_DOWN
+CHAIN_TOUT=DETOUR_METER_TOUT
+CHAIN_TIN=DETOUR_METER_TIN
 
-# ipset'ы, которые заводят init-скрипты. Цели маршрутов (singbox_tN) считаются
-# вместе с основным набором: для схемы это всё одна лента «через VPN».
-SB_SETS_STATIC="singbox_domains singbox_all singbox_udp_vpn"
 ZP_SET=zapret_domains
-WL_SET=singbox_whitelist
+# Серверы всех профилей «адрес,порт» (detour-vpnservers) — по ним видны и
+# временные экземпляры, и цели маршрутов на других профилях.
+VS_SET=singbox_vpnservers
+# Адреса активной цепочки из settings.json (upstream_ips): их разрешает сборка
+# конфига, а в VS_SET домен попадает только после фонового detour-geo.
+EP_SET=detour_meter_ep
+EP_CACHE=/tmp/detour-meter.ep
 
 lan_iface() {
     if [ "$PLATFORM" = keenetic ]; then
@@ -67,33 +85,72 @@ wan_iface() {
     fi
 }
 
-# Все существующие наборы sing-box, включая динамические цели маршрутов.
 # `ipset list -n` без имени печатает все наборы — по нему и сверяемся, потому
 # что `ipset list -n ИМЯ` на отсутствующем наборе ругается в stderr.
-sb_sets() {
-    _all=$(ipset list -n 2>/dev/null)
-    for s in $SB_SETS_STATIC; do
-        echo "$_all" | grep -qx "$s" && echo "$s"
-    done
-    echo "$_all" | grep '^singbox_t[0-9]'
-}
-
 have_set() {
     ipset list -n 2>/dev/null | grep -qx "$1"
 }
 
-# Режим маршрутизации: от него зависит, какая лента измеряется напрямую, а
-# какая остаётся остатком.
-#
-# ⚠ ЗДЕСЬ ОБЯЗАНА БЫТЬ ОБРАТНАЯ ССЫЛКА \1 — два символа, а не управляющий байт
-# 0x01. В файле лежал именно байт (следствие правки через printf/echo -e с
-# интерпретацией escape): sed подставлял его вместо режима, функция никогда не
-# возвращала all-except, и в режиме «всё, кроме белого списка» ВЕСЬ трафик
-# туннеля подписывался как «Напрямую». Проверено живьём: 33.5 МБ, скачанные
-# через VPN, легли в direct, а vpn остался нулём. Правя эту строку, не пропускай
-# её через лишний слой шелл-экранирования.
-routing_mode() {
-    sed -n 's/.*"routing_mode"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$ETC/sing-box/settings.json" 2>/dev/null | head -1
+# ⚠ ОБРАТНАЯ ССЫЛКА \1 — два символа, а не управляющий байт 0x01 (однажды в файл
+# попал именно байт, и режим не читался). Правя, не пропускай строку через лишний
+# слой шелл-экранирования.
+settings_val() {
+    sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$ETC/sing-box/settings.json" 2>/dev/null | head -1
+}
+
+routing_mode() { settings_val routing_mode; }
+
+running() {
+    if command -v pgrep >/dev/null 2>&1; then
+        pgrep -f "$1" >/dev/null 2>&1
+    else
+        ps w 2>/dev/null | grep -v grep | grep -q -- "$1"
+    fi
+}
+
+# Работает ли ОСНОВНОЙ экземпляр движка — та же проверка, что engine_pid в
+# detour-api (по ней панель пишет «VPN не запущен»). Временные экземпляры
+# (detour-health, WARP, подписки) — тоже «sing-box run», но с другим -c.
+engine_on() {
+    [ -f "$ETC/detour/power.off" ] && return 1
+    if [ "$PLATFORM" = keenetic ]; then
+        [ -f "$ETC/detour/singbox.enabled" ] || return 1
+        _rundir=/opt/var/run/detour-engine
+    else
+        _rundir=/var/etc/detour-engine
+    fi
+    if [ "$(cat "$ETC/sing-box/engine" 2>/dev/null)" = mihomo ]; then
+        running "mihomo -d $_rundir"
+    else
+        running "sing-box run -c $ETC/sing-box/config.json"
+    fi
+}
+
+# zapret работает, только если жив один из движков обхода. Набор zapret_domains
+# переживает остановку, и без этой проверки трафик к его адресам продолжал бы
+# числиться «обходом», хотя идёт напрямую.
+zapret_on() {
+    [ -f "$ETC/detour/power.off" ] && return 1
+    running "tpws-zapret" || running "nfqws2"
+}
+
+# Набор адресов активной цепочки пересобирается, только когда в settings.json
+# сменилась строка upstream_ips (смена профиля, переразрешение имён).
+sync_ep() {
+    _cur=$(settings_val upstream_ips)
+    if have_set "$EP_SET" && [ -f "$EP_CACHE" ] && [ "$_cur" = "$(cat "$EP_CACHE" 2>/dev/null)" ]; then
+        return 0
+    fi
+    ipset create "$EP_SET" hash:ip -exist 2>/dev/null || return 1
+    _tmp=${EP_SET}_n
+    ipset destroy "$_tmp" 2>/dev/null
+    ipset create "$_tmp" hash:ip 2>/dev/null || return 1
+    echo "$_cur" | tr ', ' '\n\n' |
+        grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | grep -v '^127\.' |
+        sed "s/^/add $_tmp /" | ipset restore -exist 2>/dev/null
+    ipset swap "$_tmp" "$EP_SET" 2>/dev/null
+    ipset destroy "$_tmp" 2>/dev/null
+    printf '%s\n' "$_cur" > "$EP_CACHE"
 }
 
 # --- установка правил ------------------------------------------------------
@@ -102,69 +159,108 @@ install_chain() {
     lan=$(lan_iface)
     [ -n "$lan" ] || lan=br-lan
 
-    for c in $CHAIN_UP $CHAIN_DOWN; do
+    for c in $CHAIN_UP $CHAIN_DOWN $CHAIN_TOUT $CHAIN_TIN; do
         iptables -t mangle -N "$c" 2>/dev/null
         iptables -t mangle -F "$c"
     done
 
-    # Порядок правил повторяет порядок вердиктов в nat: цепочка zapret стоит в
-    # PREROUTING выше sing-box, а белый список уводит соединение мимо туннеля.
-    # Считаем по ПЕРВОМУ совпадению, иначе один и тот же трафик попадёт в две
-    # ленты сразу и сумма перевалит за сто процентов.
-    for dir in dst src; do
-        [ "$dir" = dst ] && chain=$CHAIN_UP || chain=$CHAIN_DOWN
-        have_set "$ZP_SET" &&
-            iptables -t mangle -A "$chain" -m set --match-set "$ZP_SET" $dir -j RETURN 2>/dev/null
-        have_set "$WL_SET" &&
-            iptables -t mangle -A "$chain" -m set --match-set "$WL_SET" $dir -j RETURN 2>/dev/null
-        for s in $(sb_sets); do
-            iptables -t mangle -A "$chain" -m set --match-set "$s" $dir -j RETURN 2>/dev/null
-        done
-    done
+    # Наборы заводим сами, если их ещё нет: правило со ссылкой на отсутствующий
+    # набор не встаёт, а цепочка переустанавливается только при пропаже
+    # переходов. detour-vpnservers потом подменяет содержимое через swap — ссылки
+    # правил это переживают.
+    # Типы — те же, что у init-скриптов (zapret — hash:net): `-exist` с другим
+    # типом там уже не прошёл бы, и zapret не поднялся бы.
+    ipset create "$ZP_SET" hash:net -exist 2>/dev/null
+    ipset create "$VS_SET" hash:ip,port -exist 2>/dev/null
+    sync_ep
 
-    # Подключаем к PREROUTING: трафик из локальной сети (вверх) и всё, что
-    # пришло снаружи (вниз). Правила без -j, только счёт, поэтому цепочки
-    # безопасно висят даже при выключенном sing-box.
+    # Обход DPI: tpws соединяется с настоящим адресом, поэтому ответы приходят с
+    # адреса из набора и видны в PREROUTING в обе стороны.
+    iptables -t mangle -A $CHAIN_UP -m set --match-set "$ZP_SET" dst -j RETURN 2>/dev/null
+    iptables -t mangle -A $CHAIN_DOWN -m set --match-set "$ZP_SET" src -j RETURN 2>/dev/null
+
+    # Туннель: только трафик самого роутера (OUTPUT/INPUT). Устройство в сети со
+    # своим VPN-клиентом идёт через FORWARD и сюда не попадает — для роутера это
+    # прямой трафик. Считаем по первому совпадению.
+    iptables -t mangle -A $CHAIN_TOUT -m set --match-set "$VS_SET" dst,dst -j RETURN 2>/dev/null
+    iptables -t mangle -A $CHAIN_TOUT -m set --match-set "$EP_SET" dst -j RETURN 2>/dev/null
+    iptables -t mangle -A $CHAIN_TIN -m set --match-set "$VS_SET" src,src -j RETURN 2>/dev/null
+    iptables -t mangle -A $CHAIN_TIN -m set --match-set "$EP_SET" src -j RETURN 2>/dev/null
+
+    # Правила без вердикта, только счёт, поэтому цепочки безопасно висят даже
+    # при выключенном sing-box. Интерфейс у туннельных переходов не задан
+    # нарочно: при двух WAN туннель может уйти через любой.
     iptables -t mangle -D PREROUTING -i "$lan" -j $CHAIN_UP 2>/dev/null
     iptables -t mangle -I PREROUTING 1 -i "$lan" -j $CHAIN_UP
     iptables -t mangle -D PREROUTING ! -i "$lan" -j $CHAIN_DOWN 2>/dev/null
     iptables -t mangle -I PREROUTING 2 ! -i "$lan" -j $CHAIN_DOWN
+    iptables -t mangle -D OUTPUT -j $CHAIN_TOUT 2>/dev/null
+    iptables -t mangle -I OUTPUT 1 -j $CHAIN_TOUT
+    iptables -t mangle -D INPUT -j $CHAIN_TIN 2>/dev/null
+    iptables -t mangle -I INPUT 1 -j $CHAIN_TIN
 }
 
 remove_chain() {
     lan=$(lan_iface)
     iptables -t mangle -D PREROUTING -i "$lan" -j $CHAIN_UP 2>/dev/null
     iptables -t mangle -D PREROUTING ! -i "$lan" -j $CHAIN_DOWN 2>/dev/null
-    for c in $CHAIN_UP $CHAIN_DOWN; do
+    iptables -t mangle -D OUTPUT -j $CHAIN_TOUT 2>/dev/null
+    iptables -t mangle -D INPUT -j $CHAIN_TIN 2>/dev/null
+    for c in $CHAIN_UP $CHAIN_DOWN $CHAIN_TOUT $CHAIN_TIN; do
         iptables -t mangle -F "$c" 2>/dev/null
         iptables -t mangle -X "$c" 2>/dev/null
     done
-    rm -f "$STATE"
+    # iptables-nft отпускает ссылку на набор не сразу после -X: первый destroy
+    # отвечает «in use» (замерено на home).
+    ipset destroy "$EP_SET" 2>/dev/null || { sleep 1; ipset destroy "$EP_SET" 2>/dev/null; }
+    rm -f "$STATE" "$EP_CACHE"
 }
 
+# Переходы в цепочки туннеля появились в 2.24.2: старые цепочки после
+# обновления пакета без них считаются неустановленными и пересобираются.
 installed() {
-    iptables -t mangle -S PREROUTING 2>/dev/null | grep -q -- "-j $CHAIN_UP"
+    _pre=$(iptables -t mangle -S PREROUTING 2>/dev/null)
+    _out=$(iptables -t mangle -S OUTPUT 2>/dev/null)
+    _in=$(iptables -t mangle -S INPUT 2>/dev/null)
+    case "$_pre" in *"-j $CHAIN_UP"*) ;; *) return 1 ;; esac
+    case "$_out" in *"-j $CHAIN_TOUT"*) ;; *) return 1 ;; esac
+    case "$_in" in *"-j $CHAIN_TIN"*) ;; *) return 1 ;; esac
 }
 
 # --- чтение счётчиков ------------------------------------------------------
 
-# Сумма байтов по правилам цепочки, где встречается имя набора.
-# $1 — цепочка, $2 — «sb» или «zp».
+# Сумма байтов по всем правилам цепочки: в каждой цепочке теперь только одна
+# лента, а правила взаимоисключающие (первое совпадение делает RETURN).
 chain_bytes() {
-    _chain=$1
-    _kind=$2
-    iptables -t mangle -L "$_chain" -vxn 2>/dev/null | awk -v kind="$_kind" '
-        /match-set/ {
-            set = ""
-            for (i = 1; i <= NF; i++) if ($i == "match-set") set = $(i + 1)
-            if (set == "") next
-            if (set ~ /^zapret_/) k = "zp"
-            else if (set == "singbox_whitelist") k = "wl"
-            else k = "sb"
-            if (k == kind) total += $2
-        }
-        END { print total + 0 }
-    '
+    iptables -t mangle -L "$1" -vxn 2>/dev/null |
+        awk '/match-set/ { total += $2 } END { printf "%.0f\n", total + 0 }'
+}
+
+# Абсолютные счётчики лент: tun (туннель VPN), zap (обход DPI).
+read_lanes() {
+    tun=$(($(chain_bytes $CHAIN_TOUT) + $(chain_bytes $CHAIN_TIN)))
+    zap=$(($(chain_bytes $CHAIN_UP) + $(chain_bytes $CHAIN_DOWN)))
+    engine=0
+    engine_on && engine=1
+    zapon=0
+    zapret_on && zapon=1
+}
+
+# Раскладка дельт по лентам. Вход: d_wan d_tun d_zap engine zapon.
+# Движок не запущен — VPN строго ноль (туннель мог мелькнуть у временных
+# экземпляров: проверка доступности, подписки). zapret не запущен — то же с
+# обходом. Остальное — «Напрямую». Если туннель шёл через второй WAN, которого
+# нет в итоге, «всего» подтягиваем до суммы лент, а не уводим прямую в минус.
+split_lanes() {
+    [ "$engine" = 1 ] && d_vpn=$d_tun || d_vpn=0
+    [ "$zapon" = 1 ] || d_zap=0
+    [ "$d_vpn" -lt 0 ] && d_vpn=0
+    [ "$d_zap" -lt 0 ] && d_zap=0
+    d_dir=$((d_wan - d_vpn - d_zap))
+    if [ "$d_dir" -lt 0 ]; then
+        d_dir=0
+        d_wan=$((d_vpn + d_zap))
+    fi
 }
 
 # Принятые и отданные байты интерфейса из /proc/net/dev: «$1 == имя:» здесь не
@@ -197,19 +293,18 @@ read_counters() {
     wan_tx=${2:-0}
     wan_total=$((wan_rx + wan_tx))
 
-    vpn=$(($(chain_bytes $CHAIN_UP sb) + $(chain_bytes $CHAIN_DOWN sb)))
-    zap=$(($(chain_bytes $CHAIN_UP zp) + $(chain_bytes $CHAIN_DOWN zp)))
-    wl=$(($(chain_bytes $CHAIN_UP wl) + $(chain_bytes $CHAIN_DOWN wl)))
+    read_lanes
 
-    p_ts=0 p_wan=0 p_vpn=0 p_zap=0 p_wl=0 p_rx=-1 p_tx=-1
+    # p_tun = -1: файл состояния писала версия до 2.24.2 (там лента VPN считалась
+    # иначе), разница с ним бессмысленна — начинаем с чистой базы.
+    p_ts=0 p_wan=0 p_tun=-1 p_zap=0 p_rx=-1 p_tx=-1
     if [ -f "$STATE" ]; then
         # shellcheck disable=SC2034  # значения приходят из файла состояния
         . "$STATE" 2>/dev/null || true
         p_ts=${M_TS:-0}
         p_wan=${M_WAN:-0}
-        p_vpn=${M_VPN:-0}
+        p_tun=${M_TUN:--1}
         p_zap=${M_ZAP:-0}
-        p_wl=${M_WL:-0}
         # Минус один, а не ноль: после обновления пакета в файле состояния этих
         # ключей ещё нет, и «ноль» был бы неотличим от честного нуля счётчика —
         # первая же дельта получилась бы равна всему, что интерфейс принял с
@@ -218,34 +313,32 @@ read_counters() {
         p_tx=${M_TX:--1}
     fi
 
-    cat > "$STATE" <<EOF
+    cat > "$STATE" <<EOS
 M_TS=$now
 M_WAN=$wan_total
-M_VPN=$vpn
+M_TUN=$tun
 M_ZAP=$zap
-M_WL=$wl
 M_RX=$wan_rx
 M_TX=$wan_tx
-EOF
+EOS
 
     span=$((now - p_ts))
-    # Счётчики обнулились (перезапуск sing-box пересоздал цепочки) или первое
-    # чтение — дельту показывать нечестно, отдаём нули и ждём следующего раза.
-    if [ "$p_ts" -eq 0 ] || [ "$span" -le 0 ] ||
-        [ "$vpn" -lt "$p_vpn" ] || [ "$zap" -lt "$p_zap" ] ||
-        [ "$wl" -lt "$p_wl" ] || [ "$wan_total" -lt "$p_wan" ]; then
+    # Счётчики обнулились (перезапуск пересоздал цепочки) или первое чтение —
+    # дельту показывать нечестно, отдаём нули и ждём следующего раза.
+    if [ "$p_ts" -eq 0 ] || [ "$span" -le 0 ] || [ "$p_tun" -lt 0 ] ||
+        [ "$tun" -lt "$p_tun" ] || [ "$zap" -lt "$p_zap" ] ||
+        [ "$wan_total" -lt "$p_wan" ]; then
         echo '{"ok":true,"supported":true,"warming":true,"exact":true,"direct":0,"vpn":0,"bypass":0,"total":0,"bytes":{"direct":0,"vpn":0,"bypass":0,"total":0,"rx":0,"tx":0},"span":0}'
         return
     fi
 
     d_wan=$((wan_total - p_wan))
+    d_tun=$((tun - p_tun))
     d_zap=$((zap - p_zap))
 
-    # Приём и передача по отдельности — из счётчиков самого интерфейса. По
-    # цепочкам ipset направления разделить НЕЛЬЗЯ: в режиме списка обратный
-    # трафик туннеля приходит с адреса VPN-сервера, которого нет ни в одном
-    # наборе, поэтому «скачано через VPN» цепочкой DOWN не измеряется вовсе.
-    # Счётчики интерфейса верны в обе стороны — на них и строим скорость.
+    # Приём и передача по отдельности — из счётчиков самого интерфейса: лента
+    # туннеля их не различает (это шифрованный поток), а интерфейс верен в обе
+    # стороны — на нём и строим скорость.
     if [ "$p_rx" -lt 0 ] || [ "$p_tx" -lt 0 ] ||
         [ "$wan_rx" -lt "$p_rx" ] || [ "$wan_tx" -lt "$p_tx" ]; then
         d_rx=0
@@ -255,18 +348,7 @@ EOF
         d_tx=$((wan_tx - p_tx))
     fi
 
-    # В режиме «всё кроме» списка проксируемых доменов нет вовсе: в туннель
-    # идёт всё, что не попало в белый список. Тогда измеримая лента — прямая,
-    # а VPN считается остатком. В обычном режиме наоборот.
-    if [ "$(routing_mode)" = all-except ]; then
-        d_dir=$((wl - p_wl))
-        d_vpn=$((d_wan - d_dir - d_zap))
-        [ "$d_vpn" -lt 0 ] && d_vpn=0
-    else
-        d_vpn=$((vpn - p_vpn))
-        d_dir=$((d_wan - d_vpn - d_zap))
-        [ "$d_dir" -lt 0 ] && d_dir=0
-    fi
+    split_lanes
 
     sum=$((d_dir + d_vpn + d_zap))
     if [ "$sum" -le 0 ]; then
@@ -310,15 +392,15 @@ sample_counters() {
     wan_rx=${1:-0}
     wan_tx=${2:-0}
 
-    vpn=$(($(chain_bytes $CHAIN_UP sb) + $(chain_bytes $CHAIN_DOWN sb)))
-    zap=$(($(chain_bytes $CHAIN_UP zp) + $(chain_bytes $CHAIN_DOWN zp)))
-    wl=$(($(chain_bytes $CHAIN_UP wl) + $(chain_bytes $CHAIN_DOWN wl)))
+    read_lanes
 
-    printf '{"ok":true,"ts":%d,"wan":"%s","mode":"%s",' \
+    # tun/zap — абсолютные байты туннеля и обхода, engine/zapon — запущены ли
+    # движки прямо сейчас (раскладку по ним делает потребитель, см. split_lanes).
+    printf '{"ok":true,"v":2,"ts":%d,"wan":"%s","mode":"%s",' \
         "$now" "$wan" "$(routing_mode)"
     printf '"wan_rx":%d,"wan_tx":%d,"wan_total":%d,' \
         "$wan_rx" "$wan_tx" "$((wan_rx + wan_tx))"
-    printf '"vpn":%d,"zap":%d,"wl":%d}\n' "$vpn" "$zap" "$wl"
+    printf '"tun":%d,"zap":%d,"engine":%d,"zapon":%d}\n' "$tun" "$zap" "$engine" "$zapon"
 }
 
 case "${1:-read}" in
@@ -341,6 +423,7 @@ case "${1:-read}" in
                 exit 0
             }
         fi
+        sync_ep
         read_counters
         ;;
     sample)
@@ -350,6 +433,7 @@ case "${1:-read}" in
                 exit 0
             }
         fi
+        sync_ep
         sample_counters
         ;;
     *)

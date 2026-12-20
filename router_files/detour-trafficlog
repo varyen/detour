@@ -43,7 +43,6 @@ MIN_KEEP=1440
 HOUR_KEEP=720
 
 jnum() { echo "$1" | sed -n "s/.*\"$2\":\([0-9][0-9]*\).*/\1/p" | head -1; }
-jstr() { echo "$1" | sed -n "s/.*\"$2\":\"\([^\"]*\)\".*/\1/p" | head -1; }
 
 # --- сбор -----------------------------------------------------------------
 
@@ -58,22 +57,26 @@ tick() {
     wan=$(jnum "$snap" wan_total)
     rx=$(jnum "$snap" wan_rx)
     tx=$(jnum "$snap" wan_tx)
-    vpn=$(jnum "$snap" vpn)
+    tun=$(jnum "$snap" tun)
     zap=$(jnum "$snap" zap)
-    wl=$(jnum "$snap" wl)
-    mode=$(jstr "$snap" mode)
+    engine=$(jnum "$snap" engine)
+    zapon=$(jnum "$snap" zapon)
     [ -n "${ts:-}" ] || return 1
-    rx=${rx:-0} tx=${tx:-0}
+    # Снимок без «tun» — detour-meter старше сборщика (пакет обновляется целиком,
+    # но cron мог попасть между файлами). Не пишем ничего.
+    [ -n "${tun:-}" ] || return 1
+    rx=${rx:-0} tx=${tx:-0} zap=${zap:-0}
+    engine=${engine:-0} zapon=${zapon:-0}
 
-    p_ts=0 p_wan=0 p_vpn=0 p_zap=0 p_wl=0 p_hour=0
+    p_ts=0 p_wan=0 p_tun=-1 p_zap=0 p_hour=0
     # Минус один — «ключа в базе не было» (её писала версия до появления
     # направлений). Ноль здесь означал бы честный ноль счётчика, и первая же
     # дельта вышла бы равна всему, что интерфейс принял с загрузки.
     p_rx=-1 p_tx=-1
     if [ -f "$STATE" ]; then
         . "$STATE" 2>/dev/null || true
-        p_ts=${T_TS:-0} p_wan=${T_WAN:-0} p_vpn=${T_VPN:-0}
-        p_zap=${T_ZAP:-0} p_wl=${T_WL:-0} p_hour=${T_HOUR:-0}
+        p_ts=${T_TS:-0} p_wan=${T_WAN:-0} p_tun=${T_TUN:--1}
+        p_zap=${T_ZAP:-0} p_hour=${T_HOUR:-0}
         p_rx=${T_RX:--1} p_tx=${T_TX:--1}
     fi
 
@@ -82,9 +85,8 @@ tick() {
         cat > "$STATE" <<EOF
 T_TS=$ts
 T_WAN=$wan
-T_VPN=$vpn
+T_TUN=$tun
 T_ZAP=$zap
-T_WL=$wl
 T_RX=$rx
 T_TX=$tx
 T_HOUR=${1:-$p_hour}
@@ -100,8 +102,9 @@ EOF
     # Счётчик поехал назад — цепочки пересоздали (перезапуск sing-box) или
     # интерфейс переподняли. Интервал выбрасываем целиком: в график лучше
     # дырка, чем отрицательный всплеск или фальшивый пик на всю историю.
-    if [ "$wan" -lt "$p_wan" ] || [ "$vpn" -lt "$p_vpn" ] ||
-        [ "$zap" -lt "$p_zap" ] || [ "$wl" -lt "$p_wl" ]; then
+    # p_tun = -1 — базу писала версия до 2.24.2, где лента VPN считалась иначе.
+    if [ "$p_tun" -lt 0 ] || [ "$wan" -lt "$p_wan" ] ||
+        [ "$tun" -lt "$p_tun" ] || [ "$zap" -lt "$p_zap" ]; then
         write_state "$cur_hour"
         return 0
     fi
@@ -110,20 +113,15 @@ EOF
     [ "$span" -gt 0 ] || return 0
 
     d_wan=$((wan - p_wan))
+    d_tun=$((tun - p_tun))
     d_zap=$((zap - p_zap))
-    # Та же логика лент, что и в detour-meter: в режиме «всё, кроме белого
-    # списка» измерима ПРЯМАЯ лента (белый список), а VPN — остаток; в обычном
-    # режиме наоборот. Раньше режим не читался вовсе, и весь трафик туннеля
-    # подписывался как «Напрямую» — см. комментарий в detour-meter.
-    if [ "$mode" = all-except ]; then
-        d_dir=$((wl - p_wl))
-        d_vpn=$((d_wan - d_dir - d_zap))
-        [ "$d_vpn" -lt 0 ] && d_vpn=0
-    else
-        d_vpn=$((vpn - p_vpn))
-        d_dir=$((d_wan - d_vpn - d_zap))
-        [ "$d_dir" -lt 0 ] && d_dir=0
-    fi
+    # Та же раскладка, что split_lanes в detour-meter: VPN — байты туннеля и
+    # только при запущенном движке, обход — только при запущенном zapret,
+    # остальное — напрямую. Состояние движков берётся на конец интервала.
+    [ "$engine" = 1 ] && d_vpn=$d_tun || d_vpn=0
+    [ "$zapon" = 1 ] || d_zap=0
+    d_dir=$((d_wan - d_vpn - d_zap))
+    [ "$d_dir" -lt 0 ] && d_dir=0
 
     # Направления — из счётчиков интерфейса, а не из лент: по лентам разделить
     # приём и передачу нельзя (см. detour-meter). До первого тика с новыми
