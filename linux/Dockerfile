@@ -10,12 +10,12 @@
 # amneziawg в ядрах дистрибутивов нет.
 #
 #   docker build -t detour-box linux/                     (x86_64)
-#   docker build --build-arg OWRT=armsr-armv8-25.12.0 \
+#   docker build --build-arg OWRT=armsr-armv8-25.12.7 \
 #                -t detour-box linux/                     (arm64)
 #
 # Обычно образ собирает и запускает install.sh.
 
-ARG OWRT=x86-64-25.12.0
+ARG OWRT=x86-64-25.12.7
 
 # --- AmneziaWG: userspace-реализация и утилита awg, обе статически ----------
 FROM golang:1.25-alpine AS awg-go

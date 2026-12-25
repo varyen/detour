@@ -20,7 +20,8 @@
 #
 # Панель по умолчанию открыта только на 127.0.0.1 хоста: снаружи к ней ходят
 # через SSH-туннель (ssh -L 8080:127.0.0.1:8080 root@сервер). --panel-public
-# публикует её на все адреса — тогда сразу смените пароль и выпустите сертификат.
+# публикует её на все адреса; если учётки ещё нет, скрипт заведёт admin со
+# случайным паролем и напечатает его — иначе панель достаётся первому зашедшему.
 #
 # Подписки клиентов (все протоколы клиента одной ссылкой) отдаёт отдельный
 # веб-сервер на --sub-port, панели там нет. --sub-local публикует его только на
@@ -121,8 +122,8 @@ case "$XHTTP_PORT" in ''|*[!0-9]*) die "--xhttp-port — число" ;; esac
 [ "$XHTTP_REALITY" = 1 ] && [ "$XHTTP_PORT" = 0 ] && die "--xhttp-reality нужен вместе с --xhttp-port"
 case "$HTTPS_PORT" in ''|*[!0-9]*) die "--https-port — число" ;; esac
 case "$(uname -m)" in
-    x86_64|amd64) OWRT=x86-64-25.12.0 ;;
-    aarch64|arm64) OWRT=armsr-armv8-25.12.0 ;;
+    x86_64|amd64) OWRT=x86-64-25.12.7 ;;
+    aarch64|arm64) OWRT=armsr-armv8-25.12.7 ;;
     *) die "архитектура $(uname -m) не поддерживается (нужна x86_64 или arm64)" ;;
 esac
 
@@ -163,6 +164,15 @@ DVER=$(curl -fsSL --max-time 15 "https://api.github.com/repos/$REPO/releases/lat
     | sed -n 's/.*"tag_name": *"v\{0,1\}\([^"]*\)".*/\1/p' | head -1 || true)
 [ -n "$DVER" ] && say "Detour $DVER (последний релиз)"
 docker build --build-arg OWRT="$OWRT" --build-arg DETOUR_VERSION="$DVER" -t "$NAME-box" "$HERE"
+
+ADMIN_PASS=""; ADMIN_HASH=""
+if [ "$PANEL_PUBLIC" = 1 ] && ! docker run --rm --entrypoint /bin/sh -v "$NAME-detour:/d" "$NAME-box" \
+        -c '[ -s /d/.box/detour.auth ]'; then
+    ADMIN_PASS=$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')
+    ADMIN_HASH=$(printf '%s' "$ADMIN_PASS" | docker run --rm -i --entrypoint /bin/sh "$NAME-box" \
+        -c 'openssl passwd -6 -stdin') || ADMIN_HASH=""
+    [ -n "$ADMIN_HASH" ] || die "не удалось создать учётку панели — без неё наружу её не публикую"
+fi
 
 docker network inspect "$NAME-net" >/dev/null 2>&1 || docker network create "$NAME-net" >/dev/null
 docker rm -f "$NAME" >/dev/null 2>&1 || true
@@ -216,6 +226,7 @@ docker run -d --name "$NAME" --hostname "$NAME" --restart unless-stopped \
     --privileged --network "$NAME-net" \
     -p "${PANEL_BIND}${PANEL_PORT}:80/tcp" -p "$PORT:$PORT/udp" -p "$VPORT:$VPORT/tcp" \
     -e DETOUR_SERVER_PORT="$PORT" -e DETOUR_VLESS_PORT="$VPORT" -e DETOUR_ENDPOINT="$ENDPOINT" -e DETOUR_PANEL_WAN="$PANEL_PUBLIC" \
+    -e DETOUR_ADMIN_HASH="$ADMIN_HASH" \
     "$@" \
     -v "$NAME-detour:/etc/detour" -v "$NAME-singbox:/etc/sing-box" -v "$NAME-config:/etc/config" \
     -v "$NAME-zapret:/etc/zapret-tpws" \
@@ -233,13 +244,17 @@ Detour запущен.
 
   Панель:   http://${PANEL_BIND:-<IP сервера>:}${PANEL_PORT}/detour/
 EOF
+[ -z "$ADMIN_PASS" ] || cat <<EOF
+  Вход:     admin / $ADMIN_PASS
+            (создан сейчас, больше нигде не показывается; смените в панели)
+EOF
 [ "$PANEL_PUBLIC" = 1 ] || cat <<EOF
             (доступна только с сервера; со своего компьютера:
              ssh -L ${PANEL_PORT}:127.0.0.1:${PANEL_PORT} root@$ENDPOINT
              и откройте http://127.0.0.1:${PANEL_PORT}/detour/)
 EOF
 cat <<EOF
-  Дальше:   задайте пароль панели, добавьте профиль или подписку, затем
+  Дальше:   $([ -n "$ADMIN_PASS" ] || echo "задайте пароль панели, ")добавьте профиль или подписку, затем
             «Сервисы → Свой VPN-сервер» — включить и завести клиентов.
             Порты сервера уже совпадают с опубликованными ($PORT/udp, $VPORT/tcp).
   Подписки: порт $SUB_PORT/tcp (0 — выключены); ссылка — в карточке клиента.

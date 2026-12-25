@@ -1,0 +1,52 @@
+#!/bin/sh
+# Закрывает наружу то, что приходит вместе с OpenWrt, а панели Detour не нужно.
+#
+#   detour-harden [--restart]
+#
+# Linux-сервер (контейнер, box.conf BOX=1). В образе OpenWrt пароль root пустой,
+# а LuCI живёт на том же uhttpd, что и панель: с опубликованной панелью в неё
+# входил кто угодно — root без пароля. Плюс /ubus отвечает до авторизации
+# (GHSA-788h-w5m4-j5xv). Поэтому в контейнере LuCI, cgi-io и /ubus выключены, а
+# пароль root заблокирован: хозяин ходит через docker exec.
+#
+# Роутер. LuCI и /ubus в локальной сети не трогаем — это интерфейс хозяина
+# роутера; закрываем их только на публичном vhost панели (detour-cert).
+#
+# Идемпотентен. --restart перезапускает uhttpd, если настройки поменялись.
+
+[ -d /opt/etc/ndm ] && exit 0
+
+BOX=0
+[ -f /etc/detour/box.conf ] && . /etc/detour/box.conf
+
+if [ "$BOX" != 1 ]; then
+    [ -x /usr/sbin/detour-cert ] && /usr/sbin/detour-cert harden-vhost
+    exit 0
+fi
+
+# Пустой пароль (root::) — вход без пароля в LuCI и в dropbear. Заданный
+# хозяином не трогаем.
+if grep -q '^root::' /etc/shadow 2>/dev/null; then
+    sed -i 's/^root::/root:*:/' /etc/shadow
+    logger -t detour "harden: пустой пароль root заблокирован"
+fi
+
+changed=0
+for o in ubus_prefix ucode_prefix lua_prefix; do
+    uci -q get "uhttpd.main.$o" >/dev/null || continue
+    uci -q delete "uhttpd.main.$o" && changed=1
+done
+[ "$changed" = 1 ] && uci commit uhttpd
+
+# Без префиксов uhttpd отдал бы /cgi-bin/luci обычным файлом. Обновление
+# luci-base вернёт файлы — поэтому скрипт зовётся при каждом старте.
+rm -f /www/cgi-bin/luci /www/cgi-bin/cgi-backup /www/cgi-bin/cgi-download \
+    /www/cgi-bin/cgi-exec /www/cgi-bin/cgi-upload
+grep -q 'cgi-bin/luci' /www/index.html 2>/dev/null &&
+    echo '<!DOCTYPE html><meta http-equiv="refresh" content="0; URL=/detour/">' > /www/index.html
+
+if [ "$changed" = 1 ]; then
+    logger -t detour "harden: LuCI и /ubus в контейнере выключены"
+    [ "${1:-}" = --restart ] && /etc/init.d/uhttpd restart >/dev/null 2>&1
+fi
+exit 0

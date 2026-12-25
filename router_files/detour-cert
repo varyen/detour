@@ -481,6 +481,40 @@ panel_backend() {
     printf '127.0.0.1:%s' "$_pp"
 }
 
+# LuCI и /ubus живут на том же uhttpd, что и панель, и `location /` отдавал их
+# в интернет вместе с ней. /ubus отвечает до авторизации — это root без пароля
+# (GHSA-788h-w5m4-j5xv). Префиксы, а не regex: nginx бывает собран без PCRE.
+panel_vhost_deny() {
+    cat <<'EOF'
+    # detour-deny: только панель, без LuCI и ubus
+    location ^~ /ubus { return 404; }
+    location ^~ /cgi-bin/luci { return 404; }
+    location ^~ /cgi-bin/cgi- { return 404; }
+EOF
+}
+
+# Дописать запреты в vhost, созданный прежней версией.
+harden_panel_vhost() {
+    [ -f "$NGINX_PANEL_VHOST" ] || return 0
+    grep -q 'detour-deny' "$NGINX_PANEL_VHOST" && return 0
+    _hb=$(mktemp /tmp/detour-vhost.XXXXXX) || return 1
+    _hd=$(mktemp /tmp/detour-deny.XXXXXX) || { rm -f "$_hb"; return 1; }
+    cp -p "$NGINX_PANEL_VHOST" "$_hb"
+    { panel_vhost_deny; echo; } > "$_hd"
+    awk -v f="$_hd" '
+        !done && /^[ \t]*location \/ \{/ { while ((getline l < f) > 0) print l; done = 1 }
+        { print }' "$_hb" > "$NGINX_PANEL_VHOST"
+    rm -f "$_hd"
+    if grep -q 'detour-deny' "$NGINX_PANEL_VHOST" && nginx -t >/dev/null 2>&1; then
+        rm -f "$_hb"; nginx_reload
+        log "panel vhost: LuCI и /ubus закрыты"
+        return 0
+    fi
+    cat "$_hb" > "$NGINX_PANEL_VHOST"; rm -f "$_hb"
+    log "panel vhost: не удалось закрыть LuCI и /ubus — конфиг оставлен прежним"
+    return 1
+}
+
 # Install the managed name-based :443 vhost so SNI=<domain> serves OUR cert and proxies
 # to the panel. Guarded by `nginx -t` (revert on failure). Idempotent — same path each
 # time. Called only when the domain doesn't already serve its own cert, so it never
@@ -500,6 +534,8 @@ server {
     ssl_certificate     $_pc/fullchain.pem;
     ssl_certificate_key $_pc/privkey.pem;
     ssl_protocols TLSv1.2 TLSv1.3;
+
+$(panel_vhost_deny)
 
     location / {
         proxy_pass http://$_pb;
@@ -689,6 +725,8 @@ fi
 CMD="${1:-detect}"
 
 case "$CMD" in
+harden-vhost)
+    harden_panel_vhost ;;
 detect)
     _acme=no; find_acme >/dev/null 2>&1 && _acme=yes
     _dom=""; _exp=""; _res=""; _err=""; _ctgt=""

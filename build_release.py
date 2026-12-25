@@ -139,6 +139,7 @@ PANEL_FILES = [
     (("router-backup", "etc", "sysctl.d", "99-mptcp.conf"), "etc/sysctl.d/99-mptcp.conf", 0o644),
     (("router_files", "base64-shim.sh"), "usr/bin/base64", 0o755),
     (("router_files", "detour-bootstrap-install"), "usr/sbin/detour-bootstrap-install", 0o755),
+    (("router_files", "detour-harden"), "usr/sbin/detour-harden", 0o755),
     # Переустановка после прошивки: postinst копирует в /etc/uci-defaults.
     (("router_files", "detour-restore"), "usr/share/detour/detour-restore", 0o755),
     (("router_files", "detour-update"), "usr/sbin/detour-update", 0o755),
@@ -553,6 +554,12 @@ fi
 # no-op when feed + packages are already present.
 if [ -x /usr/sbin/detour-bootstrap-install ]; then
     ( sleep 5; /usr/sbin/detour-bootstrap-install ) </dev/null >/dev/null 2>&1 &
+fi
+
+# 2d') Закрыть LuCI и /ubus там, где наружу смотрит панель. С задержкой и в
+# фоне: рестарт uhttpd/nginx оборвал бы запрос панели, из которой идёт обновление.
+if [ -x /usr/sbin/detour-harden ]; then
+    ( sleep 8; /usr/sbin/detour-harden --restart ) </dev/null >/dev/null 2>&1 &
 fi
 
 # 2e) Migrate GL.iNet Secure DNS to have fallback (add Google DoH).

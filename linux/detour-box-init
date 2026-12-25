@@ -21,6 +21,7 @@
 #   DETOUR_HTTPS_PORT    порт панели по HTTPS внутри контейнера (опубликован тем же)
 #   DETOUR_ACME=1        80-й порт хоста проброшен на ACME_PORT — сертификат
 #                        выпускается из панели (HTTP-01)
+#   DETOUR_ADMIN_HASH    хэш пароля admin для первого запуска с открытой панелью
 #   DETOUR_PANEL_WAN=1   пускать в панель всех; иначе — только сам хост
 
 ip4=$(ip -4 -o addr show dev eth0 2>/dev/null | awk '{ print $4; exit }')
@@ -106,6 +107,8 @@ else
     uci -q delete firewall.detour_panel_tls
 fi
 uci commit firewall
+# LuCI, /ubus и пустой пароль root образа OpenWrt — не для опубликованной панели.
+[ -x /usr/sbin/detour-harden ] && /usr/sbin/detour-harden
 exit 0
 EOF
 chmod 755 /etc/uci-defaults/99-detour-box
@@ -119,6 +122,10 @@ for f in $PERSIST; do
     b=/etc/detour/.box/$(basename "$f")
     [ -s "$b" ] && cp -p "$b" "$f"
 done
+if [ ! -s /etc/detour.auth ] && [ -n "${DETOUR_ADMIN_HASH:-}" ]; then
+    ( umask 077; printf 'admin:%s\n' "$DETOUR_ADMIN_HASH" > /etc/detour.auth )
+    cp -p /etc/detour.auth /etc/detour/.box/detour.auth
+fi
 sync_cmd="for f in $PERSIST; do [ -s \$f ] && cp -p \$f /etc/detour/.box/; done"
 mkdir -p /etc/crontabs
 grep -v 'detour/.box' /etc/crontabs/root 2>/dev/null > /etc/crontabs/root.new
