@@ -1,0 +1,75 @@
+Package: detour-awg-go
+Version: 1.0.1-1
+Source: https://github.com/varyen/detour
+License: GPL-3.0-or-later
+Section: net
+Priority: optional
+Maintainer: Maintainer <you@example.com>
+Architecture: all
+Installed-Size: 4194497
+Description: Userspace AmneziaWG (amneziawg-go + awg subset) for the Detour VPN server. Keenetic/Entware (mipsel soft-float). (1.0.1-1)
+Filename: detour-awg-go_1.0.1-1_all.ipk
+Size: 1501103
+MD5Sum: ff7afb1809e906b5108c00688e4df569
+SHA256sum: eb29bb34a7705d99100a882245b4c364b946418686f0ab246c0789fc383d86b5
+
+Package: mihomo
+Version: 1.19.36-1
+Source: https://github.com/varyen/detour
+License: GPL-3.0-or-later
+Section: net
+Priority: optional
+Maintainer: Maintainer <you@example.com>
+Architecture: all
+Installed-Size: 70123677
+Description: mihomo (MetaCubeX, Clash.Meta core). Detour feed build - sidecar for AmneziaWG profiles (sing-box has no AmneziaWG). Keenetic/Entware (mipsel soft-float). (1.19.36-1)
+Filename: mihomo_1.19.36-1_all.ipk
+Size: 22146117
+MD5Sum: 8141fbd3dffddf9d54d295fd84faf4c9
+SHA256sum: 8c19df9bec754db351f952a73025d9f8af7578d0ff4c1c04445d6420535ab0da
+
+Package: sing-box
+Version: 1.14.11-1
+Source: https://github.com/varyen/detour
+License: GPL-3.0-or-later
+Section: net
+Priority: optional
+Maintainer: Maintainer <you@example.com>
+Architecture: all
+Installed-Size: 95009220
+Description: sing-box universal proxy platform. Detour feed build for Keenetic/Entware (mipsel soft-float, musl-static). (1.14.11-1)
+Filename: sing-box_1.14.11-1_all.ipk
+Size: 28664004
+MD5Sum: 7c9bc014da9e2f912a245b25f4b55b3f
+SHA256sum: 0af5e1765606c8c729f51c91f40d72640b75ae850f01e42268f3eefa8b50579a
+
+Package: tpws-zapret
+Version: 72.13-1
+Source: https://github.com/varyen/detour
+License: GPL-3.0-or-later
+Section: net
+Priority: optional
+Maintainer: Maintainer <you@example.com>
+Architecture: all
+Installed-Size: 127024
+Description: zapret tpws transparent DPI-bypass proxy (bol-van/zapret). Detour feed build for Keenetic/Entware (mipsel). (72.13-1)
+Filename: tpws-zapret_72.13-1_all.ipk
+Size: 126769
+MD5Sum: 587469212d0d0bd106823f969540747e
+SHA256sum: 0bef4b376f1574895bda85b9551b0a1b5f2220bc4b1edc7f72ab1194aae3ab95
+
+Package: xray-detour
+Version: 26.3.27-1
+Source: https://github.com/varyen/detour
+License: GPL-3.0-or-later
+Section: net
+Priority: optional
+Maintainer: Maintainer <you@example.com>
+Architecture: all
+Installed-Size: 34341021
+Description: Xray-core (XTLS) as xray-detour. Detour feed build - VLESS xhttp inbound of the Detour VPN server (sing-box has no xhttp). Keenetic/Entware (mipsel soft-float). (26.3.27-1)
+Filename: xray-detour_26.3.27-1_all.ipk
+Size: 10384319
+MD5Sum: 06dd17f4efc4d4248bf1e5c94764c7e1
+SHA256sum: c6b1aeae1d9f4532204ad14a694e0f1b2f11eb4c6b687fa268c078c0a11d4e0a
+

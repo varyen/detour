@@ -1,0 +1,50 @@
+Package: detour-awg-go
+Version: 1.0.1
+Architecture: noarch
+Installed-Size: 3670178
+Description: Userspace AmneziaWG (amneziawg-go + awg subset) for the Detour VPN server on OpenWrt without kmod-amneziawg.
+Filename: detour-awg-go_1.0.1_noarch.apk
+Size: 1480961
+MD5Sum: d025ac9c6591d94e18c230c3f5fccf92
+SHA256sum: f778b5003a9f729e679727adf80263bc93bb6e49891652ff00b303868abd293f
+
+Package: mihomo
+Version: 1.19.36
+Architecture: noarch
+Installed-Size: 63111294
+Description: mihomo (MetaCubeX, Clash.Meta core). Detour feed build - sidecar for AmneziaWG profiles (sing-box has no AmneziaWG).
+Filename: mihomo_1.19.36_noarch.apk
+Size: 22705225
+MD5Sum: 21a05edff173e3862b654694681ede85
+SHA256sum: a0fe6b7f4f4021b093e4258775cc4f7248e6db768cb25508df489ce36c17472c
+
+Package: nfqws2
+Version: 1.0.9
+Architecture: noarch
+Installed-Size: 494439
+Description: zapret2 nfqws2 NFQUEUE DPI-bypass engine + LuaJIT desync scripts (bol-van/zapret2). Optional — used by zapret2 mode.
+Filename: nfqws2_1.0.9_noarch.apk
+Size: 359596
+MD5Sum: 3f48e4e852d4e5e3b070de4e528e9573
+SHA256sum: b2ec815baee3c3f88b7f0f52d4da0f47bfd6513a81ee944fc014314c1223466d
+
+Package: tpws-zapret
+Version: 72.13
+Architecture: noarch
+Installed-Size: 110488
+Description: zapret tpws transparent DPI-bypass proxy (bol-van/zapret). Detour feed build — zapret is in no opkg feed.
+Filename: tpws-zapret_72.13_noarch.apk
+Size: 110618
+MD5Sum: 01141b2dbe5e51c322af8c38c008afef
+SHA256sum: 82838d44dfcba3e79b58a12e84864eac34439c27c9304e023af613c10061ab39
+
+Package: xray-detour
+Version: 26.3.27
+Architecture: noarch
+Installed-Size: 34209918
+Description: Xray-core (XTLS) as xray-detour. Detour feed build - VLESS xhttp inbound of the Detour VPN server (sing-box has no xhttp).
+Filename: xray-detour_26.3.27_noarch.apk
+Size: 12149276
+MD5Sum: 7d0eab82bc37e68df85102aef02e94c5
+SHA256sum: a2bde28c8ba8fc55749be25a6421360f6c90256db7de14808ae8db1a2a02015d
+
